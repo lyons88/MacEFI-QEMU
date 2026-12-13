@@ -15,7 +15,7 @@ Runs Apple's own iMac7,1 (24", Mid 2007) EFI firmware in a patched QEMU on an Ap
 | **Core 2 Extreme QX9300** | All 4 cores at 2.4 GHz. A real iMac also needs pin changes: [qx9300/README.txt](qx9300/README.txt) |
 | **Apple's firmware updater** | Writes a whole emulated flash chip |
 
-Known gaps: Sleep freezes the emulated Mac, Shut Down hangs at the very end, and the graphics need a Mac host.
+Known gaps: the emulated Mac goes to sleep but crashes when it wakes, and the graphics need a Mac host.
 
 ## What you must add yourself
 

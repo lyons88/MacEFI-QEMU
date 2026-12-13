@@ -18,4 +18,5 @@ ORDER FOR A REAL iMac
   4. Start the iMac with the OLD CPU. Only when that works, swap the CPU.
   5. If it does not start: write the original dump back.
   macOS speed steps also need c2e/iMac7_1.plist (c2e/NOTES.txt section 5); without it macOS stays at the speed the firmware sets.
-NOT COVERED BY QEMU: heat, the regulator, the real chip taking the microcode, wake from sleep.
+NOT COVERED BY QEMU: heat, the regulator, the real chip taking the microcode, waking all the way to the desktop (the firmware's part of waking works:
+both cores get their microcode and full speed back).

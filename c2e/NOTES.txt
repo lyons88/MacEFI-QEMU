@@ -119,3 +119,9 @@ STOCK CPU PROFILE (tools/run.py sets MACEFI_XE=3 unless told otherwise; MACEFI_X
    RESULT, same ROM, T7700: 2.4 GHz / 800 MHz / 4 MB / 8 GB; 98% at 2400 MHz under load. Apple's microcode B3 loads, then macOS loads its own BA.
    The macOS name patch calls ANY dual-core 800 MHz Core 2 "X9000", also the T7700. Only for a Mac that has the X9000.
    Tests ran from a shadow file; nothing was written to the USB drive.
+   VOLTAGES: the steps are calculated from what the chip reports, nothing is fixed in the ROM. Test chip with 1.10 V top and 0.925 V bottom (MACEFI_VIDHI=0x1f
+   MACEFI_VIDLO=0x11): _PSS = 2800/1.1000 2400/1.0625 2000/1.0250 1600/0.9750 1200/0.9375 V (Apple rounds one 12.5 mV step up).
+   TURBO (MACEFI_IDA=1, chip offers 15x): Apple's iMac firmware does not list it, so macOS is never told about more than 14x.
+   WAKE FROM SLEEP (firmware part only): both cores load rev 60F again from our ROM, MSR 194h is put back to 0 (no 1.2 GHz cap), both go to 14x and speed
+   control is on. After that the emulated Mac crashes at 43696555 on the way back to macOS. Apple's untouched ROM with a T7700 crashes at the same
+   address, so it is an emulator gap, not our patches. Waking all the way to the desktop is therefore NOT tested.

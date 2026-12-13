@@ -16,7 +16,7 @@ x+=['-smp','%d,sockets=1,cores=%d,threads=1'%(a.cores,a.cores)]
 if a.ram>2: os.environ['MACEFI_LOWMEM']='0xc0000000'      # where Apple's firmware ends low memory with 4 GB or more
 if a.hd:
     x+=['-drive','if=none,id=hd2,format=%s,file=%s'%(fmt(a.hd),a.hd.replace(',',',,')),'-device','ide-hd,bus=ide.3,drive=hd2','-netdev','user,id=net0','-device','e1000-82545em,netdev=net0,bus=pcie.0,addr=19.0']
-    x.remove('-no-reboot')                                   # an installer restarts the Mac
+    x.remove('-no-reboot'); x.remove('-no-shutdown')         # an installer restarts the Mac; Shut Down closes the window
 if a.usb: x+=drv('us',a.usb,0)+['-device','usb-storage,bus=u2.0,port=1,drive=us']
 src=open(R0+'/tools/run.py').read().split("q('qmp_capabilities')")[0]
 src=src.replace("'-machine','q35'","'-machine','q35,i8042=off,vmport=off'")      # USB keyboard and mouse only, as in the iMac

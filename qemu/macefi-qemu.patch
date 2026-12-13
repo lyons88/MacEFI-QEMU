@@ -1,3 +1,36 @@
+diff --git a/hw/acpi/core.c b/hw/acpi/core.c
+index a6a62a742d..2ddef5d821 100644
+--- a/hw/acpi/core.c
++++ b/hw/acpi/core.c
+@@ -367,6 +367,10 @@ static void acpi_notify_wakeup(Notifier *notifier, void *data)
+     ACPIREGS *ar = container_of(notifier, ACPIREGS, wakeup);
+     WakeupReason *reason = data;
+ 
++    /* the sleep type survives the reset: firmware reads it to choose the wake path */
++    ar->pm1.cnt.cnt |= ar->pm1.cnt.wake_typ;
++    ar->pm1.cnt.wake_typ = 0;
++    fprintf(stderr, "WAKE pm1_cnt %x\n", ar->pm1.cnt.cnt);
+     switch (*reason) {
+     case QEMU_WAKEUP_REASON_RTC:
+         ar->pm1.evt.sts |=
+@@ -602,6 +606,17 @@ static void acpi_pm_cnt_write(void *opaque, hwaddr addr, uint64_t val,
+         case 1:
+             qemu_system_suspend_request();
+             break;
++        /* the ICH codes, which Apple's ACPI tables use */
++        case 5: /* S3 */
++            fprintf(stderr, "SLEEP\n");
++            ar->pm1.cnt.wake_typ = 5 << 10;
++            qemu_system_suspend_request();
++            break;
++        case 6: /* S4 */
++        case 7: /* soft power off */
++            fprintf(stderr, "POWER OFF\n");
++            qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
++            break;
+         default:
+             if (sus_typ == ar->pm1.cnt.s4_val) { /* S4 request */
+                 qapi_event_send_suspend_disk();
 diff --git a/hw/acpi/ich9.c b/hw/acpi/ich9.c
 index 5e8f8a7eaf..9aa6e29344 100644
 --- a/hw/acpi/ich9.c
@@ -11064,7 +11097,7 @@ index 5654d51638..53a11d1c6e 100644
 +                          "pm-smbus", 32);
  }
 diff --git a/hw/i386/pc.c b/hw/i386/pc.c
-index f064aa2b3e..9830c5ff59 100644
+index f064aa2b3e..6d3172a15a 100644
 --- a/hw/i386/pc.c
 +++ b/hw/i386/pc.c
 @@ -23,6 +23,7 @@
@@ -11100,6 +11133,20 @@ index f064aa2b3e..9830c5ff59 100644
  }
  
  static uint64_t ioport80_read(void *opaque, hwaddr addr, unsigned size)
+@@ -1675,7 +1694,13 @@ static void pc_machine_reset(MachineState *machine, ResetType type)
+ 
+ static void pc_machine_wakeup(MachineState *machine)
+ {
++    CPUState *cs;
++
+     cpu_synchronize_all_states();
++    CPU_FOREACH(cs) {
++        X86_CPU(cs)->ucode_rev = 0x100000000ULL;    /* S3 cuts the power: microcode is lost */
++    }
++    macefi_cpu_power_loss();
+     pc_machine_reset(machine, RESET_TYPE_WAKEUP);
+     cpu_synchronize_all_post_reset();
+ }
 diff --git a/hw/i386/pc_q35.c b/hw/i386/pc_q35.c
 index 6c1e4eff5f..3a3c1512fd 100644
 --- a/hw/i386/pc_q35.c
@@ -12173,10 +12220,19 @@ index bba640f495..61189983e9 100644
      dc->desc = "Intel IOH device id 3420 PCIE Root Port";
      dc->vmsd = &vmstate_ioh3420;
 diff --git a/hw/pci-host/q35.c b/hw/pci-host/q35.c
-index f4556ad03a..ce9d10f6e3 100644
+index f4556ad03a..78bd9ec1ae 100644
 --- a/hw/pci-host/q35.c
 +++ b/hw/pci-host/q35.c
-@@ -567,6 +567,9 @@ static void mch_reset(DeviceState *qdev)
+@@ -549,6 +549,8 @@ static void mch_reset(DeviceState *qdev)
+     PCIDevice *d = PCI_DEVICE(qdev);
+     MCHPCIState *mch = MCH_PCI_DEVICE(d);
+ 
++    pci_set_long(d->config + 0xdc, 0);      /* scratch pad: lost at reset; Apple's firmware resets again while it is set */
++
+     pci_set_quad(d->config + MCH_HOST_BRIDGE_PCIEXBAR,
+                  MCH_HOST_BRIDGE_PCIEXBAR_DEFAULT);
+ 
+@@ -567,6 +569,9 @@ static void mch_reset(DeviceState *qdev)
          d->wmask[MCH_HOST_BRIDGE_F_SMBASE] = 0xff;
      }
  
@@ -12186,7 +12242,7 @@ index f4556ad03a..ce9d10f6e3 100644
      mch_update(mch);
  }
  
-@@ -703,7 +706,7 @@ static void mch_class_init(ObjectClass *klass, const void *data)
+@@ -703,7 +708,7 @@ static void mch_class_init(ObjectClass *klass, const void *data)
       * implement integrated graphics, so uses the PCI ID for the 82P35
       * chipset.
       */
@@ -12254,6 +12310,18 @@ index ae19d60203..899199e0ad 100644
          case 0x22:
              if (hs->kind == HID_MOUSE) {
                  memcpy(data, qemu_mouse_hid_report_descriptor,
+diff --git a/include/hw/acpi/acpi.h b/include/hw/acpi/acpi.h
+index dc3672db52..3e84913ffe 100644
+--- a/include/hw/acpi/acpi.h
++++ b/include/hw/acpi/acpi.h
+@@ -130,6 +130,7 @@ struct ACPIPM1CNT {
+     MemoryRegion io;
+     uint16_t cnt;
+     uint8_t s4_val;
++    uint16_t wake_typ;
+     bool acpi_only;
+ };
+ 
 diff --git a/include/hw/southbridge/ich9.h b/include/hw/southbridge/ich9.h
 index 2c35dd0484..a0709e85fc 100644
 --- a/include/hw/southbridge/ich9.h
@@ -12355,11 +12423,23 @@ index 5805d33ab9..ac85623a65 100644
          *edx = 0;
          break;
      case 7:
+diff --git a/target/i386/cpu.h b/target/i386/cpu.h
+index e6a197602d..3e08812466 100644
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -2788,6 +2788,7 @@ void cpu_x86_update_dr7(CPUX86State *env, uint32_t new_dr7);
+ 
+ /* hw/pc.c */
+ uint64_t cpu_get_tsc(CPUX86State *env);
++void macefi_cpu_power_loss(void);
+ 
+ #define CPU_RESOLVING_TYPE TYPE_X86_CPU
+ 
 diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
-index 2998b1aae7..f709de8768 100644
+index 2998b1aae7..da7e5cb607 100644
 --- a/target/i386/tcg/system/misc_helper.c
 +++ b/target/i386/tcg/system/misc_helper.c
-@@ -130,6 +130,280 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
+@@ -130,6 +130,295 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
      }
  }
  
@@ -12393,10 +12473,18 @@ index 2998b1aae7..f709de8768 100644
 +}
 +
 +/* top and bottom step, ratio << 8 | VID */
-+#define XE_HI (macefi_xe() == 3 ? 0x0c18 : macefi_xe() == 2 ? 0x0e27 : \
++static unsigned macefi_env(const char *n, unsigned d)
++{
++    const char *e = getenv(n);
++    return e ? strtoul(e, NULL, 0) : d;
++}
++/* MACEFI_VIDHI, MACEFI_VIDLO: another chip's voltages (each real chip has its own) */
++#define XE_HI ((XE_HI0 & ~63u) | macefi_env("MACEFI_VIDHI", XE_HI0 & 63))
++#define XE_LO ((XE_LO0 & ~63u) | macefi_env("MACEFI_VIDLO", XE_LO0 & 63))
++#define XE_HI0 (macefi_xe() == 3 ? 0x0c18 : macefi_xe() == 2 ? 0x0e27 : \
 +               macefi_xe() == 4 ? 0x4927 : 0x0e2b)
 +#define XE_PENRYN (macefi_xe() == 2 || macefi_xe() == 4)
-+#define XE_LO (XE_PENRYN ? 0x0617 : 0x0613)
++#define XE_LO0 (XE_PENRYN ? 0x0617 : 0x0613)
 +
 +/* TSC rate in units of 100 MHz: the top ratio, whatever speed is in use */
 +unsigned macefi_tsc_ratio(void)
@@ -12413,6 +12501,12 @@ index 2998b1aae7..f709de8768 100644
 +        t->ctl = XE_PENRYN ? XE_LO : XE_HI;
 +    }
 +    return t;
++}
++
++/* S3: speed registers go back to their power-on state */
++void macefi_cpu_power_loss(void)
++{
++    memset(macefi_sst, 0, sizeof(macefi_sst));
 +}
 +
 +/* all cores share one clock: the fastest request wins */
@@ -12489,13 +12583,14 @@ index 2998b1aae7..f709de8768 100644
 +    }
 +    switch (i) {
 +    case 0x17:          /* platform 7; top ratio 14, 1.25 V */
-+        *v = (7ULL << 50) | XE_HI;
++        *v = (7ULL << 50) | XE_HI | (macefi_env("MACEFI_P15", 0) ? 0x8000 : 0);
 +        return true;
 +    case 0xcd:          /* 2 = 200 MHz bus; MACEFI_FSB=0: a 1066 chip that still says 266 */
 +        *v = getenv("MACEFI_FSB") ? atoi(getenv("MACEFI_FSB")) & 7 : 2;
 +        return true;
 +    case 0xce:          /* super low: ratio 6 at half bus, 0.85 V; no turbo */
-+        *v = 0x060b;
++        *v = 0x060b | (macefi_env("MACEFI_IDA", 0) ?
++             (1ULL << 63) | ((uint64_t)((XE_HI & 0x1f3f) + 0x100) << 32) : 0);  /* turbo (IDA): one ratio more */
 +        return true;
 +    case 0xee:          /* bit 27: super low mode there */
 +        *v = 1u << 27;
@@ -12640,7 +12735,7 @@ index 2998b1aae7..f709de8768 100644
  void helper_wrmsr(CPUX86State *env)
  {
      uint64_t val;
-@@ -140,6 +414,9 @@ void helper_wrmsr(CPUX86State *env)
+@@ -140,6 +429,9 @@ void helper_wrmsr(CPUX86State *env)
      val = ((uint32_t)env->regs[R_EAX]) |
          ((uint64_t)((uint32_t)env->regs[R_EDX]) << 32);
  
@@ -12650,7 +12745,7 @@ index 2998b1aae7..f709de8768 100644
      switch ((uint32_t)env->regs[R_ECX]) {
      case MSR_IA32_SYSENTER_CS:
          env->sysenter_cs = val & 0xffff;
-@@ -334,6 +611,11 @@ void helper_rdmsr(CPUX86State *env)
+@@ -334,6 +626,11 @@ void helper_rdmsr(CPUX86State *env)
  
      cpu_svm_check_intercept_param(env, SVM_EXIT_MSR, 0, GETPC());
  
@@ -12662,7 +12757,7 @@ index 2998b1aae7..f709de8768 100644
      switch ((uint32_t)env->regs[R_ECX]) {
      case MSR_IA32_SYSENTER_CS:
          val = env->sysenter_cs;
-@@ -460,6 +742,9 @@ void helper_rdmsr(CPUX86State *env)
+@@ -460,6 +757,9 @@ void helper_rdmsr(CPUX86State *env)
      case MSR_MCG_STATUS:
          val = env->mcg_status;
          break;
@@ -12672,7 +12767,7 @@ index 2998b1aae7..f709de8768 100644
      case MSR_IA32_MISC_ENABLE:
          val = env->msr_ia32_misc_enable;
          break;
-@@ -517,6 +802,8 @@ G_NORETURN void helper_hlt(CPUX86State *env)
+@@ -517,6 +817,8 @@ G_NORETURN void helper_hlt(CPUX86State *env)
      cpu_loop_exit(cs);
  }
  
@@ -12681,7 +12776,7 @@ index 2998b1aae7..f709de8768 100644
  void helper_monitor(CPUX86State *env, target_ulong ptr)
  {
      if ((uint32_t)env->regs[R_ECX] != 0) {
-@@ -524,16 +811,38 @@ void helper_monitor(CPUX86State *env, target_ulong ptr)
+@@ -524,16 +826,38 @@ void helper_monitor(CPUX86State *env, target_ulong ptr)
      }
      /* XXX: store address? */
      cpu_svm_check_intercept_param(env, SVM_EXIT_MONITOR, 0, GETPC());

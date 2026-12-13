@@ -12,11 +12,12 @@ GRAPHICS HANG OF 12 DEC 22:05 ("PM4 channel is hung", black screen)
   Also fixed: a surface already copied back was used again although the system could have changed it.
   Test: JUNIPER_SHADOWS=n makes room whenever more than n are in use.
 
-SLEEP FREEZES THE EMULATED MAC (13 Dec)
-  Apple's ACPI tables use the ICH codes: sleep type 5 = S3, 6 = S4, 7 = off. QEMU's hw/acpi/core.c acts only on 0 = off, 1 = S3, 2 = S4,
-  so it ignores the command and macOS waits forever ("ACPI SLEEP" / "acpi_sleep_kernel" are the last COM1 lines).
-  Worked around, not fixed: os/Yosemite-GPU.img has com.apple.PowerManagement.plist with sleep, display sleep and disk sleep off.
-  Choosing Apple menu > Sleep still freezes it. Shut Down uses code 7, which QEMU ignores too.
+SLEEP AND SHUT DOWN (13 Dec)
+  Apple's ACPI tables use the ICH codes: sleep type 5 = S3, 6 = S4, 7 = off. Stock QEMU acts only on 0, 1 and 2. hw/acpi/core.c now knows them.
+  Shut Down: works, the emulated Mac powers off and QEMU ends.
+  Sleep: macOS goes to sleep (post log: SLEEP). To wake it: system_wakeup in QEMU's monitor. The firmware takes its wake path (needed: host bridge
+  register DCh cleared at reset, and the CPU losing its microcode), then the Mac crashes at 43696555. Same with Apple's untouched ROM. OPEN.
+  So keep sleep off: os/Yosemite-GPU.img has com.apple.PowerManagement.plist with sleep, display sleep and disk sleep off.
 
 4 CORES (13 Dec): cpuname_patch.py now also names a 4-core Core 2: "Intel Core 2 Extreme QX9300". It takes over the list's Core 2 Solo row, so a one-core
   Core 2 would show no name. 2 cores still says X9000. Checked inside Yosemite with 4 cores; on os/Yosemite-GPU.img since 13 Dec 01:57.

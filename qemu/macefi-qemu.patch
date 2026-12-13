@@ -363,7 +363,7 @@ index b3593fe981..26721435a4 100644
 +    select BITBANG_I2C
 +    select DDC
 diff --git a/hw/display/meson.build b/hw/display/meson.build
-index ffecedbf70..0cf995f346 100644
+index ffecedbf70..a46f96a71f 100644
 --- a/hw/display/meson.build
 +++ b/hw/display/meson.build
 @@ -60,6 +60,15 @@ system_ss.add(when: 'CONFIG_XLNX_DISPLAYPORT', if_true: files('xlnx_dp.c'))
@@ -382,6 +382,361 @@ index ffecedbf70..0cf995f346 100644
  system_ss.add(when: 'CONFIG_ATI_VGA', if_true: [files('ati.c', 'ati_2d.c', 'ati_dbg.c'), pixman])
  
  system_ss.add(when: [pvg, 'CONFIG_MAC_PVG_PCI'],     if_true: [files('apple-gfx.m', 'apple-gfx-pci.m')])
+@@ -143,3 +152,4 @@ endif
+ system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_lcdc.c'))
+ 
+ modules += { 'hw-display': hw_display_modules }
++system_ss.add(when: 'CONFIG_RADEON_JUNIPER', if_true: files('nv_mcp79.c'))
+diff --git a/hw/display/nv_mcp79.c b/hw/display/nv_mcp79.c
+new file mode 100644
+index 0000000000..a2bc20633a
+--- /dev/null
++++ b/hw/display/nv_mcp79.c
+@@ -0,0 +1,344 @@
++/*
++ * NVIDIA GeForce 9400M (NVAC, the graphics part of the MCP79 chipset), as in the Mac mini 3,1: enough of it for Apple's firmware
++ * driver to set a mode and draw on the screen.
++ *
++ *  - PCI: BAR 0 16 MB of registers, BAR 1 the 256 MB window on video memory, BAR 3 the 32 MB instance memory window, BAR 5 I/O.
++ *  - Registers: a plain register file, with the few that need an answer of their own in nv_reg/nv_write.
++ *  - Display controller: the core channel by way of its method registers (610300/610304), with the three "supervisor" steps that the
++ *    driver answers when the mode changes; scanout of head 0 or 1.
++ *  - A monitor with an EDID on the mini-DVI port (I2C port 3, hot-plug GPIO 0). Nothing on the Mini DisplayPort.
++ *
++ * Register names and meanings are from the nouveau project's public documentation (envytools).
++ * Not modelled: 3D and 2D engines, video decoding.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/units.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/pci/pci_device.h"
++#include "hw/i2c/i2c.h"
++#include "hw/i2c/bitbang_i2c.h"
++#include "hw/display/edid.h"
++#include "hw/display/i2c-ddc.h"
++#include "ui/console.h"
++#include "ui/surface.h"
++
++#define TYPE_NVAC "nv-mcp79-gpu"
++OBJECT_DECLARE_SIMPLE_TYPE(NvacState, NVAC)
++
++#define NV_MMIO   (16 * MiB)
++#define NV_VRAM   (256 * MiB)
++#define DDC_PORT  3
++
++struct NvacState {
++    PCIDevice parent_obj;
++    MemoryRegion mmio, vram, bar3, io;
++    QemuConsole *con;
++    uint32_t *r;
++    uint32_t evo[0x400], arm[0x400];    /* core channel methods: written, in use */
++    uint64_t delay;
++    int super;                          /* supervisor step in progress: 1-3, 0 none */
++    bitbang_i2c_interface bb;
++    I2CDDCState ddc;
++    bool scl, sda;
++    uint32_t sw, sh, soff, spitch, sfmt;
++    FILE *log;
++    uint32_t la, lv, ln;        /* repeated reads are logged once */
++};
++
++static void nv_log(NvacState *s, char dir, uint32_t a, uint32_t v, unsigned n)
++{
++    if (!s->log) {
++        return;
++    }
++    if (dir == 'R' && a == s->la && v == s->lv) {
++        s->ln++;
++        return;
++    }
++    if (s->ln) {
++        fprintf(s->log, "  (%u more)\n", s->ln);
++    }
++    s->ln = 0;
++    s->la = dir == 'R' ? a : ~0u;
++    s->lv = v;
++    fprintf(s->log, "%c%u %06x %08x\n", dir, n, a, v);
++    fflush(s->log);
++}
++
++static uint32_t *pramin(NvacState *s, uint32_t a)
++{
++    uint64_t at = ((uint64_t)s->r[0x1700 / 4] << 16) + (a & 0xffffc);
++
++    return at < NV_VRAM ? memory_region_get_ram_ptr(&s->vram) + at : NULL;
++}
++
++/* 610200: state of the core channel in bits 20-16 */
++static uint32_t evo_state(uint32_t c)
++{
++    return !(c & 1) ? 0 : c & 2 ? 0xb : c & 0x20 ? 5 : 8;
++}
++
++static void evo_method(NvacState *s, uint32_t m, uint32_t v)
++{
++    if (m != 0x80) {
++        s->evo[m / 4] = v;
++        return;
++    }
++    /* UPDATE: new outputs or timings go through the supervisor, the rest (surface, cursor) at once */
++    bool mode = memcmp(s->evo + 0x100, s->arm + 0x100, 0x400) != 0;
++    for (int h = 0; h < 2; h++) {
++        mode |= memcmp(s->evo + 0x201 + h * 0x100, s->arm + 0x201 + h * 0x100, 0x2c) != 0;
++    }
++    memcpy(s->arm, s->evo, sizeof(s->arm));
++    if (mode) {
++        s->super = 1;
++        s->r[0x610024 / 4] |= 0x10;
++    } else {
++        s->r[0x610300 / 4] &= 0x7fffffff;
++    }
++}
++
++static void ddc_drive(NvacState *s, uint32_t v)
++{
++    s->scl = v & 1;
++    bitbang_i2c_set(&s->bb, BITBANG_I2C_SCL, s->scl);
++    s->sda = bitbang_i2c_set(&s->bb, BITBANG_I2C_SDA, v >> 1 & 1);
++}
++
++static uint32_t nv_reg(NvacState *s, uint32_t a)
++{
++    uint64_t t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    if (a >= 0x700000 && a < 0x800000) {
++        uint32_t *p = pramin(s, a);
++        return p ? *p : 0;
++    }
++    switch (a) {
++    case 0x000000:
++        return 0x0ac080b1;
++    case 0x009400:
++        return t & 0xffffffe0;
++    case 0x009410:
++        return t >> 32;
++    case 0x10020c:
++        return NV_VRAM;
++    case 0x00e104:
++        return (s->r[a / 4] & ~0x44u) | 4;      /* hot-plug lines: GPIO 0 mini-DVI, 1 Mini DisplayPort */
++    case 0x00e138 + DDC_PORT * 0x18:
++        return (s->r[a / 4] & ~3u) | s->sda << 1 | s->scl;
++    case 0x00e138: case 0x00e150: case 0x00e168:
++        return s->r[a / 4] | 3;                 /* idle lines are high */
++    case 0x610200:
++        return (s->r[a / 4] & ~0x1f0000u) | evo_state(s->r[a / 4]) << 16;
++    case 0x6194a8:                              /* counts microseconds down to 0 */
++        return (s->r[a / 4] & 0xffff0000) | (t >= s->delay ? 0 : MIN((s->delay - t) / 1000, 0xffff));
++    case 0x61000c:
++        return s->r[a / 4] | 0x80000000;
++    }
++    return s->r[a / 4];
++}
++
++static uint64_t nv_read(void *o, hwaddr a, unsigned n)
++{
++    NvacState *s = o;
++    uint32_t v = nv_reg(s, a & ~3u) >> (a & 3) * 8;
++
++    if (n < 4) {
++        v &= (1u << n * 8) - 1;
++    }
++    nv_log(s, 'R', a, v, n);
++    return v;
++}
++
++static void nv_write(void *o, hwaddr a, uint64_t v, unsigned n)
++{
++    NvacState *s = o;
++    uint32_t m = (n < 4 ? (1u << n * 8) - 1 : ~0u) << (a & 3) * 8, w = (uint32_t)v << (a & 3) * 8, b = a & ~3u;
++
++    nv_log(s, 'W', a, v, n);
++    if (b >= 0x700000 && b < 0x800000) {
++        uint32_t *p = pramin(s, b);
++        if (p) {
++            *p = (*p & ~m) | (w & m);
++        }
++        return;
++    }
++    if (b == 0x610024) {                        /* events: write 1 to clear */
++        s->r[b / 4] &= ~(w & m);
++        return;
++    }
++    s->r[b / 4] = (s->r[b / 4] & ~m) | (w & m);
++    v = s->r[b / 4];
++    switch (b) {
++    case 0x00e138 + DDC_PORT * 0x18:
++        ddc_drive(s, v);
++        break;
++    case 0x00e4e4: case 0x00e534: case 0x00e584: case 0x00e5d4:     /* DisplayPort AUX: nobody answers */
++        s->r[b / 4] = (v & 0x100000) ? v | 0x1000000 : v & ~0x1000000u;
++        if (v & 0x10000) {
++            s->r[b / 4] &= ~0x10000u;
++            s->r[b / 4 + 1] = 0x100;
++        }
++        break;
++    case 0x6194a8:
++        s->delay = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (v & 0xffff) * 1000ull;
++        break;
++    case 0x61000c:
++        s->r[b / 4] &= ~0x40000000u;
++        break;
++    case 0x610300:
++        if (v & 0x80000000) {
++            if (!s->super) {
++                evo_method(s, v & 0xffc, s->r[0x610304 / 4]);
++            }
++            if ((v & 0xffc) != 0x80) {
++                s->r[b / 4] &= 0x7fffffff;
++            }
++        }
++        break;
++    case 0x610030:
++        if ((v & 0x80000000) && s->super) {
++            s->r[b / 4] &= 0x7fffffff;
++            if (++s->super <= 3) {
++                s->r[0x610024 / 4] |= 8 << s->super;
++            } else {
++                s->super = 0;
++                s->r[0x610300 / 4] &= 0x7fffffff;
++            }
++        }
++        break;
++    default:
++        if ((b & 0xffe7ff) == 0x61a004 || (b & 0xffe7ff) == 0x61c004) {
++            s->r[b / 4] &= 0x7fffffff;          /* output power: done */
++        }
++    }
++}
++
++static const MemoryRegionOps nv_ops = {
++    .read = nv_read, .write = nv_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 }, .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static uint64_t nv_io_read(void *o, hwaddr a, unsigned n)
++{
++    nv_log(o, 'i', a, 0, n);
++    return 0;
++}
++
++static void nv_io_write(void *o, hwaddr a, uint64_t v, unsigned n)
++{
++    nv_log(o, 'o', a, v, n);
++}
++
++static const MemoryRegionOps nv_io_ops = {
++    .read = nv_io_read, .write = nv_io_write, .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static bool nv_update(void *o)
++{
++    NvacState *s = o;
++
++    for (int h = 0; h < 2; h++) {
++        uint32_t *m = s->arm + 0x200 + h * 0x100;
++        uint32_t off = m[0x60 / 4] << 8, w = m[0x68 / 4] & 0x7fff, hh = m[0x68 / 4] >> 16 & 0x7fff;
++        /* bit 20: plain lines, the pitch in bytes. Otherwise tiles, the pitch in 64-byte units; the driver draws through a BAR 1 window
++         * that untiles (001900-001960), and this model keeps the plain lines that go through it. */
++        uint32_t pitch = m[0x6c / 4] & 0x100000 ? m[0x6c / 4] & 0xfff00 : (m[0x6c / 4] >> 8 & 0xfff) * 64, fmt = m[0x70 / 4] >> 8 & 0xff;
++        pixman_format_code_t pf = fmt == 0xe8 ? PIXMAN_r5g6b5 : fmt == 0xe9 ? PIXMAN_x1r5g5b5 :
++                                  fmt == 0xd5 ? PIXMAN_x8b8g8r8 : PIXMAN_x8r8g8b8;
++
++        if (w < 320 || hh < 200 || pitch < w * 2 || (uint64_t)off + (uint64_t)pitch * hh > NV_VRAM) {
++            continue;
++        }
++        if (w != s->sw || hh != s->sh || off != s->soff || pitch != s->spitch || fmt != s->sfmt) {
++            s->sw = w, s->sh = hh, s->soff = off, s->spitch = pitch, s->sfmt = fmt;
++            nv_log(s, 'S', off, w << 16 | hh, 4);
++            qemu_console_set_surface(s->con, qemu_create_displaysurface_from(w, hh, pf, pitch,
++                                     (uint8_t *)memory_region_get_ram_ptr(&s->vram) + off));
++        }
++        qemu_console_update_full(s->con);
++        break;
++    }
++    return true;
++}
++
++static const GraphicHwOps nv_gfx_ops = { .gfx_update = nv_update };
++
++static void nv_reset(DeviceState *d)
++{
++    NvacState *s = NVAC(d);
++
++    memset(s->r, 0, NV_MMIO);
++    memset(s->evo, 0, sizeof(s->evo));
++    memset(s->arm, 0, sizeof(s->arm));
++    s->super = 0;
++    s->scl = s->sda = 1;
++}
++
++static void nv_realize(PCIDevice *d, Error **errp)
++{
++    NvacState *s = NVAC(d);
++    const char *e = getenv("MACEFI_NVTRACE");
++
++    s->r = g_malloc0(NV_MMIO);
++    s->log = e ? fopen(e, "w") : NULL;
++    memory_region_init_io(&s->mmio, OBJECT(s), &nv_ops, s, "nvac-mmio", NV_MMIO);
++    memory_region_init_io(&s->io, OBJECT(s), &nv_io_ops, s, "nvac-io", 0x80);
++    memory_region_init_ram(&s->vram, OBJECT(s), "nvac-vram", NV_VRAM, &error_fatal);
++    memory_region_init_io(&s->bar3, OBJECT(s), &nv_io_ops, s, "nvac-bar3", 32 * MiB);
++    pci_register_bar(d, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
++    pci_register_bar(d, 1, PCI_BASE_ADDRESS_MEM_TYPE_64 | PCI_BASE_ADDRESS_MEM_PREFETCH, &s->vram);
++    pci_register_bar(d, 3, PCI_BASE_ADDRESS_MEM_TYPE_64 | PCI_BASE_ADDRESS_MEM_PREFETCH, &s->bar3);
++    pci_register_bar(d, 5, PCI_BASE_ADDRESS_SPACE_IO, &s->io);
++    I2CBus *bus = i2c_init_bus(DEVICE(s), "nvac.ddc");
++    bitbang_i2c_init(&s->bb, bus);
++    i2c_slave_set_address(I2C_SLAVE(&s->ddc), 0x50);
++    qdev_realize(DEVICE(&s->ddc), BUS(bus), &error_abort);
++    pci_config_set_interrupt_pin(d->config, 1);
++    s->con = qemu_graphic_console_create(DEVICE(s), 0, &nv_gfx_ops, s);
++}
++
++static void nv_init(Object *o)
++{
++    object_initialize_child(o, "edid", &NVAC(o)->ddc, TYPE_I2CDDC);
++}
++
++static const Property nv_properties[] = {
++    DEFINE_EDID_PROPERTIES(NvacState, ddc.edid_info),
++};
++
++static void nv_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, nv_reset);
++    device_class_set_props(dc, nv_properties);
++    dc->hotpluggable = false;
++    dc->desc = "NVIDIA GeForce 9400M (MCP79)";
++    set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
++    k->realize = nv_realize;
++    k->class_id = PCI_CLASS_DISPLAY_VGA;
++    k->vendor_id = 0x10de;
++    k->device_id = 0x0861;
++    k->revision = 0xb1;
++}
++
++static const TypeInfo nv_info = {
++    .name = TYPE_NVAC,
++    .parent = TYPE_PCI_DEVICE,
++    .instance_size = sizeof(NvacState),
++    .class_init = nv_class_init,
++    .instance_init = nv_init,
++    .interfaces = (const InterfaceInfo[]) { { INTERFACE_CONVENTIONAL_PCI_DEVICE }, { INTERFACE_PCIE_DEVICE }, { } },
++};
++
++static void nv_register(void)
++{
++    type_register_static(&nv_info);
++}
++type_init(nv_register)
 diff --git a/hw/display/radeon_juniper.c b/hw/display/radeon_juniper.c
 new file mode 100644
 index 0000000000..633dffcb0b

@@ -9,6 +9,7 @@ log=f'{R}/logs/{n}.trace'
 # MACEFI_GPU=vga: plain VGA card. Default: Radeon HD 5770 (68b8) with gpu/5770-apple.rom, which Apple's AMD drivers run on.
 # The older test card: MACEFI_GPUID=0x68ba MACEFI_GPUROM=gpu/juniper-efi.rom
 GPU='VGA,bus=peg' if os.environ.get('MACEFI_GPU')=='vga' else 'radeon-juniper,bus=peg,x-device-id='+os.environ.get('MACEFI_GPUID','0x68b8')+',romfile='+os.environ.get('MACEFI_GPUROM',R+'/gpu/5770-apple.rom')+',bar64=on,bar_mb=256,vram_mb=1024'
+if os.environ.get('MACEFI_GPU',('nvac' if n.startswith('MM31') else ''))=='nvac': GPU='nv-mcp79-gpu,bus=peg'      # the Mini's own 9400M
 if os.path.exists(log): os.unlink(log)
 # The CPU's speed registers: 3 T7700 2.4 GHz (stock iMac7,1), 1 X7900, 2 X9000, 4 QX9300. MACEFI_XE='' turns them off.
 if n in B or os.environ.get('MACEFI_BOARD'): os.environ.setdefault('MACEFI_XE','3')

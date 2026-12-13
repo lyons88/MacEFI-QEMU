@@ -34,6 +34,14 @@ BUILD
   ca3582a79a5fb94d1c89e5a0b53ee3519ffdf7ca6a1ae84277c2bd25ab05eb09  vm/MM31.fd
   940f369d0eb1a12a8c035cf71809df61f2866fcdde23a4088ebd80691116f971  vm/MM31-Quad.fd
 
+3.6 GHZ (OPTIONAL, EMULATOR ONLY)
+python3 tools/mini_oc_patch.py vm/MM31-Quad.fd vm/MM31-Quad-OC36.fd
+Adds 3.60, 3.47, 3.20, 2.93 and 2.67 GHz above Apple's five steps (2.53 to 1.60 GHz), which keep their speeds and voltages. Yosemite goes to
+3.6 GHz under load and back to 1.6 GHz when idle. QEMU itself does not get faster.
+Do not flash it: 3.6 GHz is 42% over the rating, the voltages (1.25 V at the top) are guesses, and the Mini's cooling and power supply
+were made for a 25 W dual core.
+  3f0b9240d60a9dbda7095ee0b879822581fc1c0a62b318787c98a131983cb4a9  vm/MM31-Quad-OC36.fd
+
 FOR A REAL MAC MINI
 Do not flash vm/MM31-Quad.fd: it has no serial number data. Read the Mini's own 4 MB chip twice, check that both dumps are the same, and
 give that dump to build.sh. Keep the dump, and have a programmer ready to write it back.

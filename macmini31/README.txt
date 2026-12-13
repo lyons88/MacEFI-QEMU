@@ -50,9 +50,18 @@ A four-core CPU may also need changes to the CPU's pins. The emulator cannot tes
 KNOWN GAPS OF THE EMULATED BOARD
 - Graphics: see THE GEFORCE 9400M below for what is missing.
 - The Mini DisplayPort has nothing connected.
-- No Ethernet.
+- In one of seven starts on 2026-12-13, macOS crashed in Nvidia's graphics driver before the login screen. Starting again worked; the cause is
+  not known.
 - A few starts hung while the firmware woke the other cores. The cause is not known. Later starts worked.
 - Not tested: more than 4 GB of RAM, sleep.
+
+SOUND AND ETHERNET
+- Sound: MACEFI_AUDIO=coreaudio zsh macmini31/run.sh ...  (pa or alsa on Linux). The codec is the Mini's Realtek ALC885 with all of its parts, and
+  Yosemite's own AppleHDA driver uses it. Output only: nothing is recorded from the inputs, and nothing counts as plugged in.
+- Ethernet: the Mini's own Nvidia controller (hw/net/nv_eth.c, 10de:0ab0) with Apple's nvenet driver. It is on by default, through QEMU's user
+  network: the Mac reaches the internet, nothing outside reaches the Mac. 10 MB files went both ways three times without damage, at 12 to 38 MB/s.
+  Not done: jumbo frames, wake on LAN, statistics. The address is QEMU's (52:54:00:...), as a ROM without board data has none.
+  MACEFI_ETHLOG=1 logs the registers. Register names come from Linux's forcedeth driver.
 
 THE GEFORCE 9400M
 The emulated chip is the Mini's own (MCP79). Apple's unchanged Nvidia drivers run on it: the one in the firmware and the ones in Yosemite

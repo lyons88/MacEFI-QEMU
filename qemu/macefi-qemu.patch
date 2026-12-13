@@ -92,7 +92,7 @@ index 5b1c910156..d06f4b5eaf 100644
  
      ich9_pm_update_periodic_timer(pm,
 diff --git a/hw/audio/hda-codec.c b/hw/audio/hda-codec.c
-index 173fe56bea..90bca56998 100644
+index 173fe56bea..8171159454 100644
 --- a/hw/audio/hda-codec.c
 +++ b/hw/audio/hda-codec.c
 @@ -18,6 +18,7 @@
@@ -103,110 +103,328 @@ index 173fe56bea..90bca56998 100644
  #include "hw/pci/pci.h"
  #include "hw/core/qdev-properties.h"
  #include "intel-hda.h"
-@@ -187,6 +188,12 @@ struct HDAAudioState {
+@@ -105,6 +106,8 @@ static void hda_codec_parse_fmt(uint32_t format, struct audsettings *as)
+     switch (format & AC_FMT_BITS_MASK) {
+     case AC_FMT_BITS_8:  as->fmt = AUDIO_FORMAT_S8;  break;
+     case AC_FMT_BITS_16: as->fmt = AUDIO_FORMAT_S16; break;
++    case AC_FMT_BITS_20:
++    case AC_FMT_BITS_24:        /* both in 32 bit words */
+     case AC_FMT_BITS_32: as->fmt = AUDIO_FORMAT_S32; break;
+     }
+ 
+@@ -167,7 +170,7 @@ struct HDAAudioStream {
+     } voice;
+     uint8_t compat_buf[HDA_BUFFER_SIZE];
+     uint32_t compat_bpos;
+-    uint8_t buf[8192]; /* size must be power of two */
++    uint8_t buf[16384]; /* size must be power of two */
+     int64_t rpos;
+     int64_t wpos;
+     QEMUTimer *buft;
+@@ -187,11 +190,18 @@ struct HDAAudioState {
      /* properties */
      uint32_t debug;
      bool     mixer;
 +
-+    /* ALC885: last value of each 8 bit "set" verb, and the output path */
++    /* ALC885: last value of each 8 bit "set" verb, amplifiers, coefficients */
 +    bool     alc885;
 +    uint8_t  alc_reg[64][256];
-+    uint8_t  alc_gain[2];
-+    bool     alc_mute_mix, alc_mute_dac;
++    uint8_t  alc_amp[64][2][2][16];     /* node, output, right, input number */
++    uint16_t alc_coef[256], alc_at;
++    uint8_t  alc_dac;                   /* the one that plays */
  };
  
  static inline uint32_t hda_bytes_per_second(HDAAudioStream *st)
-@@ -445,8 +452,89 @@ static void hda_audio_setup(HDAAudioStream *st)
+ {
+-    return 2 * (uint32_t)st->as.nchannels * (uint32_t)st->as.freq;
++    return (st->as.fmt == AUDIO_FORMAT_S32 ? 4 : 2) * (uint32_t)st->as.nchannels * (uint32_t)st->as.freq;
+ }
+ 
+ static inline void hda_timer_sync_adjust(HDAAudioStream *st, int64_t target_pos)
+@@ -445,8 +455,282 @@ static void hda_audio_setup(HDAAudioStream *st)
      }
  }
  
 +static void hda_audio_command(HDACodecDevice *hda, uint32_t nid, uint32_t data);
 +
++/*
++ * Realtek ALC885, the codec of the 2007 to 2009 Apple machines: five stereo
++ * DACs (02-05, 25), each with a mixer (0c-0f, 26), and eight pins (14-1b) that
++ * choose one of the mixers.  All DACs share the one output stream of this
++ * device.  The inputs are there for drivers to find, but they record nothing.
++ */
++typedef struct AlcNode {
++    uint32_t caps, amp_in, amp_out, pin;
++    uint8_t n, conn[11];
++} AlcNode;
++
++static bool alc885_node(uint32_t nid, AlcNode *w)
++{
++    static const uint8_t in[] = { 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x14, 0x15, 0x16, 0x17, 0x0b };
++    static const uint8_t out[] = { 0x0c, 0x0d, 0x0e, 0x0f, 0x26 };
++
++    memset(w, 0, sizeof(*w));
++    switch (nid) {
++    case 0x02 ... 0x05:
++    case 0x25:
++        w->caps = 0x11;
++        break;
++    case 0x06:
++        w->caps = 0x211;
++        break;
++    case 0x07 ... 0x09:
++        w->caps = 0x10011b;
++        w->amp_in = 0x80032e10;
++        w->n = 1;
++        w->conn[0] = 0x24 - (nid - 7);
++        break;
++    case 0x0a:
++        w->caps = 0x100391;
++        w->n = 1;
++        w->conn[0] = 0x1f;
++        break;
++    case 0x0b:
++    case 0x22 ... 0x24:
++        w->caps = 0x20010b;
++        w->amp_in = nid == 0x0b ? 0x80051f17 : 0x80000000;
++        w->n = nid == 0x0b ? 10 : 11;
++        memcpy(w->conn, in, w->n);
++        break;
++    case 0x0c ... 0x0f:
++    case 0x26:
++        w->caps = 0x20010f;
++        w->amp_in = 0x80000000;
++        w->amp_out = 0x00034040;        /* 1 dB steps, 40h is 0 dB */
++        w->n = 2;
++        w->conn[0] = nid == 0x26 ? 0x25 : nid - 10;
++        w->conn[1] = 0x0b;
++        break;
++    case 0x14 ... 0x1b:
++        w->caps = 0x40018f;
++        w->amp_in = 0x00270300;
++        w->amp_out = 0x80000000;
++        w->pin = nid < 0x16 ? 0x1003f : 0x373f;
++        w->n = 5;
++        memcpy(w->conn, out, 5);
++        break;
++    case 0x1c:
++        w->caps = 0x400001;
++        w->pin = 0x20;
++        break;
++    case 0x1d:
++        w->caps = 0x400000;
++        w->pin = 0x20;
++        break;
++    case 0x1e:
++        w->caps = 0x400300;
++        w->pin = 0x10;
++        w->n = 1;
++        w->conn[0] = 0x06;
++        break;
++    case 0x1f:
++        w->caps = 0x400200;
++        w->pin = 0x20;
++        break;
++    case 0x20:
++        w->caps = 0xf00040;
++        break;
++    case 0x10 ... 0x13:
++    case 0x21:
++        w->caps = 0xf00000;
++        break;
++    default:
++        return false;
++    }
++    return true;
++}
++
 +static void alc885_set_volume(HDAAudioState *a)
 +{
 +    HDAAudioStream *st = &a->st[0];
-+    int v[2];
++    int mix = a->alc_dac == 0x25 ? 0x26 : a->alc_dac + 10, v[2];
++    bool open = false;
 +
++    /* heard if one pin that is an output takes this DAC's mixer */
++    for (int pin = 0x14; pin <= 0x1b; pin++) {
++        AlcNode w;
++
++        alc885_node(pin, &w);
++        if ((a->alc_reg[pin][0x07] & 0x40) && w.conn[MIN(a->alc_reg[pin][0x01], 4)] == mix &&
++            !(a->alc_amp[pin][1][0][0] & a->alc_amp[pin][1][1][0] & 0x80)) {
++            open = true;
++        }
++    }
 +    for (int i = 0; i < 2; i++) {
-+        /* mixer amp: 1 dB steps, 0x40 is 0 dB, 0 is off */
-+        v[i] = a->alc_gain[i] ? 255 * pow(10, (a->alc_gain[i] - 64) / 20.0) : 0;
-+        v[i] = MIN(v[i], 255);
++        uint8_t g = a->alc_amp[mix][1][i][0];
++
++        v[i] = (g & 0x7f) ? 255 * pow(10, ((g & 0x7f) - 64) / 20.0) : 0;
++        v[i] = (g & 0x80) || (a->alc_amp[mix][0][i][0] & 0x80) ? 0 : MIN(v[i], 255);
 +    }
 +    if (st->voice.out) {
-+        audio_be_set_volume_out_lr(a->audio_be, st->voice.out,
-+                                   a->alc_mute_mix || a->alc_mute_dac,
-+                                   v[0], v[1]);
++        audio_be_set_volume_out_lr(a->audio_be, st->voice.out, !open, v[0], v[1]);
 +    }
 +}
 +
-+/*
-+ * Realtek ALC885 as Apple wires it in 2007 machines.  Verbs for the widgets
-+ * on the way from the DAC to the speakers are folded onto the one output
-+ * stream of this device; everything else is remembered and read back.
-+ */
++static uint32_t alc885_param(uint32_t nid, uint32_t id)
++{
++    AlcNode w;
++
++    if (nid == 0) {
++        return id == AC_PAR_VENDOR_ID ? 0x10ec0885 : id == AC_PAR_REV_ID ? 0x100103 : id == AC_PAR_NODE_COUNT ? 0x00010001 : 0;
++    }
++    if (nid == 1) {
++        switch (id) {
++        case AC_PAR_NODE_COUNT: return 0x00020025;
++        case AC_PAR_FUNCTION_TYPE: return 1;
++        case AC_PAR_PCM: return 0x000e0560;
++        case AC_PAR_STREAM: return 1;
++        case AC_PAR_POWER_STATE: return 0xf;
++        case AC_PAR_GPIO_CAP: return 0x40000002;
++        }
++        return 0;
++    }
++    if (!alc885_node(nid, &w)) {
++        return 0;
++    }
++    switch (id) {
++    case AC_PAR_AUDIO_WIDGET_CAP: return w.caps;
++    case AC_PAR_PCM: return (w.caps >> 20) < 2 && (w.caps & 0x10) ? 0x000e0560 : 0;     /* 44.1 to 192 kHz, 16 to 24 bits */
++    case AC_PAR_STREAM: return (w.caps >> 20) < 2 && (w.caps & 0x10) ? (w.caps & 0x200 ? 5 : 1) : 0;
++    case AC_PAR_PIN_CAP: return w.pin;
++    case AC_PAR_AMP_IN_CAP: return w.amp_in;
++    case AC_PAR_AMP_OUT_CAP: return w.amp_out;
++    case AC_PAR_CONNLIST_LEN: return w.n;
++    case AC_PAR_PROC_CAP: return nid == 0x20 ? 0x1500 : 0;      /* 21 coefficients */
++    case AC_PAR_POWER_STATE: return 0xf;
++    }
++    return 0;
++}
++
++static void alc885_reset(HDAAudioState *a)
++{
++    a->alc_dac = 2;
++    for (int n = 2; n < 0x27; n++) {
++        AlcNode w;
++
++        if (alc885_node(n, &w)) {
++            memset(a->alc_amp[n][1], w.amp_out & 0x80000000 ? 0x80 : w.amp_out & 0x7f, sizeof(a->alc_amp[n][1]));
++            memset(a->alc_amp[n][0], w.amp_in & 0x80000000 ? 0x80 | (w.amp_in & 0x7f) : w.amp_in & 0x7f, sizeof(a->alc_amp[n][0]));
++        }
++    }
++}
++
 +static void alc885_command(HDACodecDevice *hda, uint32_t nid, uint32_t data)
 +{
 +    HDAAudioState *a = HDA_AUDIO(hda);
-+    uint32_t verb = (data >> 8) & 0xfff, val = data & 0xff;
++    uint32_t verb = (data >> 8) & 0xfff, val = data & 0xff, resp = 0;
 +    uint8_t *reg = a->alc_reg[nid & 63];
-+    bool dac = nid >= 2 && nid <= 6;
++    bool dac = (nid >= 2 && nid <= 5) || nid == 0x25;
++    AlcNode w;
 +
++    nid &= 63;
 +    if (getenv("MACEFI_HDA")) {
 +        fprintf(stderr, "ALC885 nid %02x data %05x\n", nid, data);
 +    }
-+    if (verb == 0xf00 && nid == 0 && val == 0) {
-+        hda_codec_response(hda, true, 0x10ec0885);
-+        return;
-+    }
-+    if (dac && ((verb == AC_VERB_SET_CHANNEL_STREAMID && val >> 4) ||
-+                (data >> 16) == 2)) {
-+        hda_audio_command(hda, 2, data);
-+        alc885_set_volume(a);
-+        return;
-+    }
-+    if ((data >> 16) == 3 && (data & AC_AMP_SET_OUTPUT)) {
-+        if (nid >= 0x0c && nid <= 0x0f) {
-+            if (data & AC_AMP_SET_LEFT) {
-+                a->alc_gain[0] = data & 0x7f;
++    switch (data >> 16) {
++    case 0x2:                                   /* sample format */
++        reg[0xa0] = data >> 8, reg[0xa1] = data;
++        if (dac && nid == a->alc_dac) {
++            goto stream;
++        }
++        break;
++    case 0xa:
++        resp = reg[0xa0] << 8 | reg[0xa1];
++        break;
++    case 0x3:
++        for (int o = 0; o < 2; o++) {
++            for (int c = 0; c < 2; c++) {
++                if ((data & (o ? AC_AMP_SET_OUTPUT : AC_AMP_SET_INPUT)) && (data & (c ? AC_AMP_SET_RIGHT : AC_AMP_SET_LEFT))) {
++                    a->alc_amp[nid][o][c][o ? 0 : data >> 8 & 15] = val;
++                }
 +            }
-+            if (data & AC_AMP_SET_RIGHT) {
-+                a->alc_gain[1] = data & 0x7f;
-+            }
-+            a->alc_mute_mix = data & 0x80;
-+        } else if (dac) {
-+            a->alc_mute_dac = data & 0x80;
 +        }
 +        alc885_set_volume(a);
-+    } else if ((verb >> 8) == 7) {
++        break;
++    case 0xb:
++        resp = a->alc_amp[nid][data >> 15 & 1][!(data & AC_AMP_GET_LEFT)][data & 0x8000 ? 0 : data & 15];
++        break;
++    case 0x4:
++        a->alc_coef[a->alc_at & 255] = data;
++        a->alc_at++;
++        break;
++    case 0xc:
++        resp = a->alc_coef[a->alc_at & 255];
++        a->alc_at++;
++        break;
++    case 0x5:
++        a->alc_at = data;
++        break;
++    case 0xd:
++        resp = a->alc_at;
++        break;
++    case 0x7:
++        if (verb == AC_VERB_SET_CODEC_RESET) {
++            alc885_reset(a);
++            break;
++        }
 +        reg[verb & 0xff] = val;
-+    } else if (verb == AC_VERB_GET_CONFIG_DEFAULT) {
-+        hda_codec_response(hda, true, ldl_le_p(reg + 0x1c));
-+        return;
-+    } else if (verb == AC_VERB_GET_SUBSYSTEM_ID) {
-+        hda_codec_response(hda, true, ldl_le_p(reg + 0x20));
-+        return;
-+    } else if ((verb >> 8) == 0xf && verb != 0xf00) {
-+        hda_codec_response(hda, true, reg[verb & 0xff]);
-+        return;
-+    } else if (verb == 0xf00 && nid < 4) {
-+        a->alc885 = false;
-+        hda_audio_command(hda, nid, data);
-+        a->alc885 = true;
-+        return;
++        if (dac && verb == AC_VERB_SET_CHANNEL_STREAMID && (val >> 4 || nid == a->alc_dac)) {
++            uint32_t f = 0x20000 | reg[0xa0] << 8 | reg[0xa1];
++            HDAAudioStream *st = &a->st[0];
++
++            if (nid != a->alc_dac) {            /* this one plays from now on, in its own format */
++                a->alc_dac = nid;
++                hda_audio_set_running(st, false);
++                st->format = f & 0xffff;
++                hda_codec_parse_fmt(st->format, &st->as);
++                hda_audio_setup(st);
++            }
++            goto stream;
++        }
++        alc885_set_volume(a);
++        break;
++    case 0xf:
++        if (verb == AC_VERB_PARAMETERS) {
++            resp = alc885_param(nid, val);
++        } else if (verb == AC_VERB_GET_CONNECT_LIST) {
++            if (alc885_node(nid, &w)) {
++                for (int i = 0; i < 4 && val + i < w.n; i++) {
++                    resp |= (uint32_t)w.conn[val + i] << (8 * i);
++                }
++            }
++        } else if (verb == AC_VERB_GET_CONFIG_DEFAULT) {
++            resp = ldl_le_p(reg + 0x1c);
++        } else if (verb == AC_VERB_GET_SUBSYSTEM_ID) {
++            resp = ldl_le_p(reg + 0x20);
++        } else if (verb == AC_VERB_GET_POWER_STATE) {
++            resp = (reg[0x05] & 15) * 0x11;     /* asked for, and reached */
++        } else if (verb == AC_VERB_GET_PIN_SENSE) {
++            resp = 0;                           /* nothing is plugged in */
++        } else {
++            resp = reg[verb & 0xff];
++        }
++        break;
 +    }
-+    hda_codec_response(hda, true, 0);
++    hda_codec_response(hda, true, resp);
++    return;
++
++stream:
++    a->alc885 = false;
++    hda_audio_command(hda, 2, data);
++    a->alc885 = true;
++    alc885_set_volume(a);
 +}
 +
  static void hda_audio_command(HDACodecDevice *hda, uint32_t nid, uint32_t data)
  {
-+    if (HDA_AUDIO(hda)->alc885 && nid != 2) {
++    if (HDA_AUDIO(hda)->alc885) {
 +        alc885_command(hda, nid, data);
 +        return;
 +    }
      HDAAudioState *a = HDA_AUDIO(hda);
      HDAAudioStream *st;
      const desc_node *node = NULL;
-@@ -814,6 +902,16 @@ static void hda_audio_init_output(HDACodecDevice *hda, Error **errp)
+@@ -814,6 +1098,16 @@ static void hda_audio_init_output(HDACodecDevice *hda, Error **errp)
      hda_audio_init(hda, desc, errp);
  }
  
@@ -216,14 +434,14 @@ index 173fe56bea..90bca56998 100644
 +
 +    a->alc885 = true;
 +    a->mixer = false;
-+    a->alc_gain[0] = a->alc_gain[1] = 0x40;
++    alc885_reset(a);
 +    hda_audio_init(hda, &output_nomixemu, errp);
 +}
 +
  static void hda_audio_init_duplex(HDACodecDevice *hda, Error **errp)
  {
      HDAAudioState *a = HDA_AUDIO(hda);
-@@ -869,6 +967,20 @@ static void hda_audio_output_class_init(ObjectClass *klass, const void *data)
+@@ -869,6 +1163,20 @@ static void hda_audio_output_class_init(ObjectClass *klass, const void *data)
      dc->desc = "HDA Audio Codec, output-only (line-out)";
  }
  
@@ -244,7 +462,7 @@ index 173fe56bea..90bca56998 100644
  static const TypeInfo hda_audio_output_info = {
      .name          = "hda-output",
      .parent        = TYPE_HDA_AUDIO,
-@@ -909,6 +1021,7 @@ static void hda_audio_register_types(void)
+@@ -909,6 +1217,7 @@ static void hda_audio_register_types(void)
  {
      type_register_static(&hda_audio_info);
      type_register_static(&hda_audio_output_info);
@@ -253,7 +471,7 @@ index 173fe56bea..90bca56998 100644
      type_register_static(&hda_audio_micro_info);
  }
 diff --git a/hw/audio/intel-hda.c b/hw/audio/intel-hda.c
-index 3d361a4976..885e1cff69 100644
+index 3d361a4976..bb2baed295 100644
 --- a/hw/audio/intel-hda.c
 +++ b/hw/audio/intel-hda.c
 @@ -18,6 +18,7 @@
@@ -284,7 +502,7 @@ index 3d361a4976..885e1cff69 100644
 +    static int on = -1;
 +
 +    if (on < 0) {
-+        on = getenv("MACEFI_HDA") != NULL;
++        on = getenv("MACEFI_HDA") && atoi(getenv("MACEFI_HDA")) > 1;
 +    }
 +    if (on && current_cpu) {
 +        fprintf(stderr, "HDA %s%u %02x %08x pc %08x\n", op, size * 8,
@@ -17740,6 +17958,546 @@ index d004e8b443..b57c2acde1 100644
  }
  
  static void applesmc_unrealize(DeviceState *dev)
+diff --git a/hw/net/meson.build b/hw/net/meson.build
+index 84f142df22..fdfaced4b7 100644
+--- a/hw/net/meson.build
++++ b/hw/net/meson.build
+@@ -7,7 +7,7 @@ system_ss.add(when: 'CONFIG_NE2000_PCI', if_true: files('ne2000-pci.c'))
+ system_ss.add(when: 'CONFIG_EEPRO100_PCI', if_true: files('eepro100.c'))
+ system_ss.add(when: 'CONFIG_PCNET_PCI', if_true: files('pcnet-pci.c'))
+ system_ss.add(when: 'CONFIG_PCNET_COMMON', if_true: files('pcnet.c'))
+-system_ss.add(when: 'CONFIG_E1000_PCI', if_true: files('e1000.c', 'e1000x_common.c'))
++system_ss.add(when: 'CONFIG_E1000_PCI', if_true: files('nv_eth.c', 'e1000.c', 'e1000x_common.c'))
+ system_ss.add(when: 'CONFIG_E1000E_PCI_EXPRESS', if_true: files('net_tx_pkt.c', 'net_rx_pkt.c'))
+ system_ss.add(when: 'CONFIG_E1000E_PCI_EXPRESS', if_true: files('e1000e.c', 'e1000e_core.c', 'e1000x_common.c'))
+ system_ss.add(when: 'CONFIG_IGB_PCI_EXPRESS', if_true: files('net_tx_pkt.c', 'net_rx_pkt.c'))
+diff --git a/hw/net/nv_eth.c b/hw/net/nv_eth.c
+new file mode 100644
+index 0000000000..1eb95b4100
+--- /dev/null
++++ b/hw/net/nv_eth.c
+@@ -0,0 +1,521 @@
++/*
++ * Nvidia MCP79 gigabit Ethernet (10de:0ab0), as in the 2009 Mac mini, with a
++ * Realtek RTL8211 as its PHY.  Register names and descriptor layouts are those
++ * of the Linux forcedeth driver.
++ *
++ * Not done: jumbo frames, VLAN tags, wake on LAN, pause frames, statistics, MSI.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/timer.h"
++#include "hw/pci/pci_device.h"
++#include "hw/core/qdev-properties.h"
++#include "net/net.h"
++#include "net/eth.h"
++#include "net/checksum.h"
++#include "qom/object.h"
++
++#define TYPE_NV_ETH "mcp79-eth"
++OBJECT_DECLARE_SIMPLE_TYPE(NvEth, NV_ETH)
++
++enum {
++    IRQ_STAT = 0x00, IRQ_MASK = 0x04, SETUP6 = 0x08, POLL = 0x0c,
++    TX_CTL = 0x84, FILTER = 0x8c, RX_CTL = 0x94, MAC_A = 0xa8, MAC_B = 0xac,
++    TX_RING = 0x100, RX_RING = 0x104, RING_SIZES = 0x108, TX_POLL = 0x10c,
++    BATCH = 0x3b0, TXRX = 0x144, TX_RING_HI = 0x148, RX_RING_HI = 0x14c,
++    MII_STAT = 0x180, MII_MASK = 0x184, MII_CTL = 0x190, MII_DATA = 0x194,
++};
++enum { IRQ_RX = 0x02, IRQ_NOBUF = 0x04, IRQ_TX = 0x10, IRQ_TIMER = 0x20, IRQ_LINK = 0x40 };
++
++struct NvEth {
++    PCIDevice parent_obj;
++    MemoryRegion mmio, io, m2, m3;
++    NICState *nic;
++    NICConf conf;
++    QEMUTimer *timer, *link;
++    uint32_t r[0x1000 / 4];
++    uint16_t phy[32];
++    uint32_t txi, rxi;
++    bool stuck;                         /* a packet waits for a free buffer */
++    int log;
++    uint8_t pkt[0x12000];
++};
++
++static void G_GNUC_PRINTF(2, 3) nve_note(NvEth *s, const char *f, ...)
++{
++    va_list v;
++
++    if (s->log) {
++        va_start(v, f);
++        vfprintf(stderr, f, v);
++        va_end(v);
++    }
++}
++
++static void nve_irq(NvEth *s, uint32_t bits)
++{
++    if ((bits & (IRQ_RX | IRQ_TX)) && (s->r[BATCH / 4] & 6)) {
++        bits |= IRQ_TIMER;              /* batched interrupts arrive as the timer's; here without the wait */
++    }
++    s->r[IRQ_STAT / 4] |= bits;
++    pci_set_irq(&s->parent_obj, (s->r[IRQ_STAT / 4] & s->r[IRQ_MASK / 4]) != 0);
++}
++
++/* a PHY needs a moment to find the link again */
++static void nve_link_up(void *o)
++{
++    NvEth *s = o;
++
++    s->r[MII_STAT / 4] |= 8;
++    if (s->r[MII_MASK / 4] & 8) {
++        nve_irq(s, IRQ_LINK);
++    }
++}
++
++static void nve_link_soon(NvEth *s)
++{
++    timer_mod(s->link, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND);
++}
++
++static void nve_timer(void *o)
++{
++    NvEth *s = o;
++
++    if ((s->r[SETUP6 / 4] & 3) == 3) {
++        timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + MAX(s->r[POLL / 4] & 0xffff, 100) * 1024LL);
++        if (s->r[IRQ_MASK / 4] & IRQ_TIMER) {
++            nve_irq(s, IRQ_TIMER);
++        }
++    }
++    if (s->stuck) {
++        qemu_flush_queued_packets(qemu_get_queue(s->nic));
++    }
++}
++
++/* a descriptor: version 1 and 2 are {address, flags}, version 3 is {high, low, vlan, flags} */
++typedef struct NveDesc {
++    uint64_t at, buf;
++    uint32_t flags;
++} NveDesc;
++
++static int nve_version(NvEth *s)
++{
++    uint32_t c = s->r[TXRX / 4];
++
++    return c & 0xc00000 ? 3 : c & 0x2100 ? 2 : 1;
++}
++
++static NveDesc nve_desc(NvEth *s, bool rx, uint32_t i)
++{
++    uint64_t ring = s->r[(rx ? RX_RING : TX_RING) / 4];
++    uint32_t d[4] = { 0 };
++    NveDesc e = { 0 };
++
++    if (nve_version(s) == 3) {
++        ring |= (uint64_t)s->r[(rx ? RX_RING_HI : TX_RING_HI) / 4] << 32;
++        e.at = ring + i * 16;
++        pci_dma_read(&s->parent_obj, e.at, d, 16);
++        e.buf = (uint64_t)le32_to_cpu(d[0]) << 32 | le32_to_cpu(d[1]);
++        e.flags = le32_to_cpu(d[3]);
++        e.at += 12;
++    } else {
++        e.at = ring + i * 8;
++        pci_dma_read(&s->parent_obj, e.at, d, 8);
++        e.buf = le32_to_cpu(d[0]);
++        e.flags = le32_to_cpu(d[1]);
++        e.at += 4;
++    }
++    return e;
++}
++
++static void nve_done(NvEth *s, NveDesc *d, uint32_t flags)
++{
++    flags = cpu_to_le32(flags);
++    pci_dma_write(&s->parent_obj, d->at, &flags, 4);
++}
++
++/* one TCP segment after the other, from a big one */
++static void nve_send_tso(NvEth *s, uint32_t len, uint32_t mss)
++{
++    uint8_t *p = s->pkt, f[2048];
++    uint32_t ihl = (p[14] & 15) * 4, thl, head, seq, n;
++
++    if (len < 54 || lduw_be_p(p + 12) != ETH_P_IP || 14 + ihl + 20 > len) {
++        nve_note(s, "NVETH: large send that is not TCP over IPv4\n");
++        return;
++    }
++    thl = (p[14 + ihl + 12] >> 4) * 4;
++    head = 14 + ihl + thl;
++    if (!mss || head + mss > sizeof(f) || head > len) {
++        return;
++    }
++    seq = ldl_be_p(p + 14 + ihl + 4);
++    for (uint32_t at = head, k = 0; at < len; at += n, k++) {
++        n = MIN(mss, len - at);
++        memcpy(f, p, head);
++        memcpy(f + head, p + at, n);
++        stw_be_p(f + 16, head - 14 + n);
++        stw_be_p(f + 18, lduw_be_p(p + 18) + k);
++        stl_be_p(f + 14 + ihl + 4, seq + at - head);
++        if (at + n < len) {
++            f[14 + ihl + 13] &= ~(0x01 | 0x08);         /* FIN and PSH only in the last one */
++        }
++        net_checksum_calculate(f, head + n, CSUM_IP | CSUM_TCP);
++        qemu_send_packet(qemu_get_queue(s->nic), f, head + n);
++    }
++}
++
++static void nve_tx(NvEth *s)
++{
++    uint32_t n = (s->r[RING_SIZES / 4] & 0x3fff) + 1, len = 0, first = 0, sent = 0;
++    bool start = true;
++
++    if (!(s->r[TX_CTL / 4] & 1)) {
++        return;
++    }
++    for (uint32_t k = 0; k <= n; k++) {
++        NveDesc d = nve_desc(s, false, s->txi);
++        bool v1 = nve_version(s) == 1;
++        uint32_t part = (d.flags & (v1 ? 0xffff : 0x3fff)) + 1;
++
++        if (!(d.flags >> 31)) {
++            break;
++        }
++        if (start) {
++            first = d.flags;
++            start = false;
++        }
++        if (len + part <= sizeof(s->pkt)) {
++            pci_dma_read(&s->parent_obj, d.buf, s->pkt + len, part);
++            len += part;
++        }
++        nve_done(s, &d, d.flags & 0x7fffffff);
++        s->txi = s->txi + 1 >= n ? 0 : s->txi + 1;
++        if (d.flags & (v1 ? 1u << 16 : 1u << 29)) {
++            nve_note(s, "NVETH tx %u flags %08x\n", len, first);
++            if (!v1 && (first & 1u << 28)) {
++                nve_send_tso(s, len, first >> 14 & 0x3fff);
++            } else {
++                if (!v1 && (first & 3u << 26)) {
++                    net_checksum_calculate(s->pkt, len, (first & 1u << 27 ? CSUM_IP : 0) |
++                                           (first & 1u << 26 ? CSUM_TCP | CSUM_UDP : 0));
++                }
++                qemu_send_packet(qemu_get_queue(s->nic), s->pkt, len);
++            }
++            len = 0;
++            start = true;
++            sent++;
++        }
++    }
++    if (sent) {
++        nve_irq(s, IRQ_TX);
++    }
++}
++
++static bool nve_wanted(NvEth *s, const uint8_t *p)
++{
++    uint32_t a = s->r[MAC_A / 4], b = s->r[MAC_B / 4];
++
++    return (p[0] & 1) || (s->r[FILTER / 4] & 0x80) ||
++           (ldl_le_p(p) == a && lduw_le_p(p + 4) == (b & 0xffff)) ||
++           (ldl_be_p(p + 2) == a && lduw_be_p(p) == (b & 0xffff));
++}
++
++static ssize_t nve_receive(NetClientState *nc, const uint8_t *buf, size_t size)
++{
++    NvEth *s = qemu_get_nic_opaque(nc);
++    uint32_t n = (s->r[RING_SIZES / 4] >> 16 & 0x3fff) + 1, f;
++    static const uint8_t zero[60];
++    size_t len = MAX(size, 60);
++    bool v1 = nve_version(s) == 1;
++    NveDesc d;
++
++    if (!(s->r[RX_CTL / 4] & 1) || size < 14 || !nve_wanted(s, buf)) {
++        return size;
++    }
++    d = nve_desc(s, true, s->rxi);
++    if (!(d.flags >> 31)) {
++        s->stuck = true;
++        nve_irq(s, IRQ_NOBUF);
++        return 0;                       /* stays in the queue */
++    }
++    s->stuck = false;
++    if (len > (d.flags & (v1 ? 0xffff : 0x3fff))) {
++        return size;
++    }
++    pci_dma_write(&s->parent_obj, d.buf, buf, size);
++    if (size < len) {
++        pci_dma_write(&s->parent_obj, d.buf + size, zero, len - size);
++    }
++    f = len | (v1 ? 1u << 16 : 1u << 29);
++    if (!v1 && (s->r[TXRX / 4] & 0x400) && size >= 34 && lduw_be_p(buf + 12) == ETH_P_IP && !(lduw_be_p(buf + 20) & 0x3fff)) {
++        f |= buf[23] == 6 ? 0x14000000 : buf[23] == 17 ? 0x18000000 : 0x10000000;   /* checksums are right */
++    }
++    nve_done(s, &d, f);
++    nve_note(s, "NVETH rx %zu to %" PRIx64 " entry %u\n", size, d.buf, s->rxi);
++    s->rxi = s->rxi + 1 >= n ? 0 : s->rxi + 1;
++    nve_irq(s, IRQ_RX);
++    return size;
++}
++
++static uint16_t nve_phy_read(NvEth *s, int reg)
++{
++    bool up = !qemu_get_queue(s->nic)->link_down;
++
++    switch (reg) {
++    case 0: return s->phy[0] & ~0x8200;             /* reset and restart are over at once */
++    case 1: return up ? 0x796d : 0x7949;            /* link, negotiation done, gigabit status in 15 */
++    case 2: return 0x001c;                          /* Realtek RTL8211 */
++    case 3: return 0xc912;
++    case 5: return up ? 0xc5e1 : 0;
++    case 6: return up ? 0x000d : 0x0004;
++    case 10: return up ? 0x3c00 : 0;                /* partner does gigabit */
++    case 15: return 0x3000;
++    case 17: return up ? 0xac00 : 0;                /* 1000, full duplex, resolved, link */
++    }
++    return s->phy[reg];
++}
++
++static void nve_reset(DeviceState *dev)
++{
++    NvEth *s = NV_ETH(dev);
++    uint8_t *m = s->conf.macaddr.a;
++
++    memset(s->r, 0, sizeof(s->r));
++    memset(s->phy, 0, sizeof(s->phy));
++    s->phy[0] = 0x1140;
++    s->phy[4] = 0x0de1;
++    s->phy[9] = 0x0300;
++    s->txi = s->rxi = 0;
++    s->stuck = false;
++    s->r[MAC_A / 4] = ldl_le_p(m);
++    s->r[MAC_B / 4] = lduw_le_p(m + 4);
++    s->r[TX_POLL / 4] = 0x8000;                     /* address is in the right order */
++    timer_del(s->timer);
++    timer_del(s->link);
++    pci_set_irq(&s->parent_obj, 0);
++}
++
++static uint64_t nve_read(void *o, hwaddr a, unsigned size)
++{
++    NvEth *s = o;
++    uint32_t v = s->r[(a & 0xffc) / 4];
++
++    switch (a & 0xffc) {
++    case TXRX:
++        v |= 8;                                     /* idle */
++        break;
++    case 0x188:                                     /* adapter control: bit 2 tells if the PHY has a link */
++        v = (v & ~4) | (qemu_get_queue(s->nic)->link_down ? 0 : 4);
++        break;
++    case 0x130:
++        v |= 0x80000000;                            /* ready after a reset */
++        break;
++    case 0x88: case 0x98:
++        v = 0;                                      /* transmitter, receiver: not busy */
++        break;
++    case 0x280 ... 0x2fc:
++        v = 0;
++        break;
++    }
++    v >>= (a & 3) * 8;
++    if (s->log > 1 || (s->log && (a & 0xffc) != IRQ_STAT)) {
++        nve_note(s, "NVETH R%u %03x %08x\n", size * 8, (unsigned)a, v);
++    }
++    return v;
++}
++
++static void nve_write(void *o, hwaddr a, uint64_t val, unsigned size)
++{
++    NvEth *s = o;
++    uint32_t v = val, *r = &s->r[(a & 0xffc) / 4];
++
++    if (size < 4) {
++        uint32_t m = MAKE_64BIT_MASK((a & 3) * 8, size * 8);
++
++        v = ((v << ((a & 3) * 8)) & m) | ((a & 0xffc) == IRQ_STAT || (a & 0xffc) == MII_STAT ? 0 : *r & ~m);
++        a &= 0xffc;
++    }
++    if (s->log > 1 || (s->log && a != IRQ_STAT)) {
++        nve_note(s, "NVETH W%u %03x %08x\n", size * 8, (unsigned)a, v);
++    }
++    switch (a) {
++    case IRQ_STAT:
++        *r &= ~v;
++        nve_irq(s, 0);
++        if (s->stuck) {
++            timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 200000);
++        }
++        return;
++    case MII_STAT:
++        *r &= ~v;
++        return;
++    case MII_MASK:
++        *r = v;
++        if (v & 8) {
++            nve_link_soon(s);
++        }
++        return;
++    case IRQ_MASK:
++        *r = v;
++        nve_irq(s, 0);
++        return;
++    case SETUP6:
++        *r = v;
++        if ((v & 3) == 3) {
++            timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + MAX(s->r[POLL / 4] & 0xffff, 100) * 1024LL);
++        }
++        return;
++    case MAC_A:
++    case MAC_B:
++        if (v == 0xffffffff) {          /* firmware without board data has no address to give: keep QEMU's own */
++            return;
++        }
++        break;
++    case TX_RING:
++        s->txi = 0;
++        break;
++    case RX_RING:
++        s->rxi = 0;
++        break;
++    case RX_CTL:
++        *r = v;
++        if (v & 1) {
++            qemu_flush_queued_packets(qemu_get_queue(s->nic));
++        }
++        return;
++    case TXRX:
++        *r = v & ~1;
++        if (v & 0x10) {
++            s->txi = s->rxi = 0;
++        } else if (v & 1) {
++            nve_tx(s);
++        }
++        return;
++    case MII_CTL:
++        *r = v & ~0x8000;
++        s->r[MII_STAT / 4] &= ~1;
++        if ((v >> 5 & 31) != 1) {                   /* nothing at this address */
++            s->r[MII_DATA / 4] = 0xffff;
++            s->r[MII_STAT / 4] |= 1;
++        } else if (v & 0x400) {
++            s->phy[v & 31] = s->r[MII_DATA / 4];
++            if ((v & 31) == 0 && (s->r[MII_DATA / 4] & 0x8200)) {
++                nve_link_soon(s);
++            }
++        } else {
++            s->r[MII_DATA / 4] = nve_phy_read(s, v & 31);
++        }
++        return;
++    }
++    *r = v;
++}
++
++static const MemoryRegionOps nve_ops = {
++    .read = nve_read,
++    .write = nve_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static uint64_t nve_none_read(void *o, hwaddr a, unsigned size)
++{
++    return 0;
++}
++
++static void nve_none_write(void *o, hwaddr a, uint64_t v, unsigned size)
++{
++}
++
++static const MemoryRegionOps nve_none_ops = {
++    .read = nve_none_read,
++    .write = nve_none_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static void nve_link(NetClientState *nc)
++{
++    nve_link_up(qemu_get_nic_opaque(nc));
++}
++
++static NetClientInfo nve_net = {
++    .type = NET_CLIENT_DRIVER_NIC,
++    .size = sizeof(NICState),
++    .receive = nve_receive,
++    .link_status_changed = nve_link,
++};
++
++static void nve_realize(PCIDevice *d, Error **errp)
++{
++    NvEth *s = NV_ETH(d);
++    const char *e = getenv("MACEFI_ETHLOG");
++
++    s->log = e ? atoi(e) : 0;
++    pci_config_set_interrupt_pin(d->config, 1);
++    memory_region_init_io(&s->mmio, OBJECT(s), &nve_ops, s, "mcp79-eth", 0x1000);
++    memory_region_init_io(&s->io, OBJECT(s), &nve_none_ops, s, "mcp79-eth-io", 8);
++    memory_region_init_io(&s->m2, OBJECT(s), &nve_none_ops, s, "mcp79-eth-2", 0x100);
++    memory_region_init_io(&s->m3, OBJECT(s), &nve_none_ops, s, "mcp79-eth-3", 0x10);
++    pci_register_bar(d, 0, 0, &s->mmio);
++    pci_register_bar(d, 1, PCI_BASE_ADDRESS_SPACE_IO, &s->io);
++    pci_register_bar(d, 2, 0, &s->m2);
++    pci_register_bar(d, 3, 0, &s->m3);
++    pci_pm_init(d, 0x44, errp);
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nve_timer, s);
++    s->link = timer_new_ns(QEMU_CLOCK_VIRTUAL, nve_link_up, s);
++    qemu_macaddr_default_if_unset(&s->conf.macaddr);
++    s->nic = qemu_new_nic(&nve_net, &s->conf, object_get_typename(OBJECT(d)), DEVICE(d)->id, &DEVICE(d)->mem_reentrancy_guard, s);
++    qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
++}
++
++static void nve_exit(PCIDevice *d)
++{
++    NvEth *s = NV_ETH(d);
++
++    timer_free(s->timer);
++    timer_free(s->link);
++    qemu_del_nic(s->nic);
++}
++
++static const Property nve_props[] = {
++    DEFINE_NIC_PROPERTIES(NvEth, conf),
++};
++
++static void nve_class_init(ObjectClass *c, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(c);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(c);
++
++    k->realize = nve_realize;
++    k->exit = nve_exit;
++    k->vendor_id = 0x10de;
++    k->device_id = 0x0ab0;
++    k->revision = 0xb1;
++    k->subsystem_vendor_id = 0x10de;
++    k->subsystem_id = 0x00b1;
++    k->class_id = PCI_CLASS_NETWORK_ETHERNET;
++    dc->desc = "Nvidia MCP79 Ethernet (2009 Mac mini)";
++    device_class_set_legacy_reset(dc, nve_reset);
++    device_class_set_props(dc, nve_props);
++    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
++}
++
++static const TypeInfo nve_info = {
++    .name = TYPE_NV_ETH,
++    .parent = TYPE_PCI_DEVICE,
++    .instance_size = sizeof(NvEth),
++    .class_init = nve_class_init,
++    .interfaces = (const InterfaceInfo[]) {
++        { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++        { },
++    },
++};
++
++static void nve_register(void)
++{
++    type_register_static(&nve_info);
++}
++
++type_init(nve_register)
 diff --git a/hw/pci-bridge/ioh3420.c b/hw/pci-bridge/ioh3420.c
 index bba640f495..61189983e9 100644
 --- a/hw/pci-bridge/ioh3420.c

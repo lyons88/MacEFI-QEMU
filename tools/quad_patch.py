@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """quad_patch.py IN.fd OUT.fd
-iMac7,1 firmware, 4 cores: adds two CPUs to the APIC table (MADT) and \\_PR.CPU2 and CPU3 to the DSDT (both in FFS file 7e374e25).
+iMac7,1 or Mac mini 3,1 firmware, 4 cores: adds two CPUs to the APIC table (MADT) and \\_PR.CPU2 and CPU3 to the DSDT (both in FFS file 7e374e25).
 The module that fills the APIC table (fc90eb7a) already walks any number of entries and is left alone.
 CPU2 and CPU3 have no steps or idle states of their own in ACPI; Yosemite changes their speed anyway. IN.fd is never changed.
-For a QX9300 run c2e_patch.py --half first, then cpuid_patch.py, this, and ram8_patch.py."""
+Mac mini 3,1: this patch alone gives 4 cores. iMac7,1 with a QX9300: run c2e_patch.py --half first, then cpuid_patch.py, this, and ram8_patch.py."""
 import sys,os,struct,uuid
 sys.path.insert(0,os.path.dirname(os.path.abspath(__file__))); import ffs,eficomp
 from c2e_patch import fix_volume,check_volume
 G=uuid.UUID('7e374e25-8e01-4fee-87f2-390c23c606cd').bytes_le
+def volume(r):
+    """start of the firmware volume that holds the tables: 0 on the iMac, b4000h on the Mini"""
+    o=r.find(G); v=r.rfind(b'_FVH',0,o)-40
+    assert v>=0 and v+struct.unpack_from('<Q',r,v+32)[0]>o; return v
 def madt(t):
     e=t.index(bytes.fromhex('0008010100000000'))+8; t=t[:e]+bytes.fromhex('0008020200000000 0008030300000000')+t[e:]
     assert t.endswith(bytes.fromhex('040601050001')); return t+bytes.fromhex('040602050001 040603050001')
@@ -34,5 +38,5 @@ def patch(r):
     assert r[o+19]&0x40; r[o+17]=-(sum(r[o:o+17])+sum(r[o+18:o+23])+sum(r[S:o+z]))&0xff; return bytes(out)
 if __name__=='__main__':
     if len(sys.argv)!=3: sys.exit(__doc__)
-    s,d=sys.argv[1:]; assert os.path.abspath(s)!=os.path.abspath(d); r=bytearray(open(s,'rb').read()); assert check_volume(r,0)
-    patch(r); fix_volume(r,0); assert check_volume(r,0); open(d,'wb').write(r); print('written',d)
+    s,d=sys.argv[1:]; assert os.path.abspath(s)!=os.path.abspath(d); r=bytearray(open(s,'rb').read()); v=volume(r); assert check_volume(r,v)
+    patch(r); fix_volume(r,v); assert check_volume(r,v); open(d,'wb').write(r); print('written',d)

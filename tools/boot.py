@@ -21,7 +21,7 @@ if a.usb: x+=drv('us',a.usb,0)+['-device','usb-storage,bus=u2.0,port=1,drive=us'
 src=open(R0+'/tools/run.py').read().split("q('qmp_capabilities')")[0]
 src=src.replace("'-machine','q35'","'-machine','q35,i8042=off,vmport=off'")      # USB keyboard and mouse only, as in the iMac
 if not os.environ.get('MACEFI_DEBUG'): src=src.replace("'guest_errors,unimp,int,cpu_reset','-trace','pci_cfg_*'","'cpu_reset'")      # full CPU logging makes Mac OS X crawl
-if a.window: src=src.replace("'-display','none'","'-display','cocoa,zoom-to-fit=on','-name','iMac7_1 firmware'")
+if a.window: src=src.replace("'-display','none'","'-display','cocoa,zoom-to-fit=on','-name',''+a.image+' firmware'")
 sys.argv=['run.py',a.image,str(a.secs)]+x+more; A=a
 exec(src.replace('os.path.abspath(__file__)',repr(os.path.abspath(__file__))))
 q('qmp_capabilities'); t=time.time(); up=False; shot=1

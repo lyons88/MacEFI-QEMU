@@ -253,7 +253,7 @@ index 173fe56bea..90bca56998 100644
      type_register_static(&hda_audio_micro_info);
  }
 diff --git a/hw/audio/intel-hda.c b/hw/audio/intel-hda.c
-index 3d361a4976..24c4480ae0 100644
+index 3d361a4976..885e1cff69 100644
 --- a/hw/audio/intel-hda.c
 +++ b/hw/audio/intel-hda.c
 @@ -18,6 +18,7 @@
@@ -264,7 +264,17 @@ index 3d361a4976..24c4480ae0 100644
  #include "hw/pci/pci.h"
  #include "hw/core/qdev-properties.h"
  #include "hw/pci/msi.h"
-@@ -1043,12 +1044,28 @@ static void intel_hda_regs_reset(IntelHDAState *d)
+@@ -324,7 +325,8 @@ static void intel_hda_corb_run(IntelHDAState *d)
+             dprint(d, 2, "%s: corb ring empty\n", __func__);
+             return;
+         }
+-        if (d->rirb_count == d->rirb_cnt) {
++        /* 0 means 256; a driver that leaves it alone never clears the status */
++        if (d->rirb_cnt && d->rirb_count == d->rirb_cnt) {
+             dprint(d, 2, "%s: rirb count reached\n", __func__);
+             return;
+         }
+@@ -1043,12 +1045,28 @@ static void intel_hda_regs_reset(IntelHDAState *d)
  
  /* --------------------------------------------------------------------- */
  
@@ -293,7 +303,7 @@ index 3d361a4976..24c4480ae0 100644
      intel_hda_reg_write(d, reg, val, MAKE_64BIT_MASK(0, size * 8));
  }
  
-@@ -1057,7 +1074,10 @@ static uint64_t intel_hda_mmio_read(void *opaque, hwaddr addr, unsigned size)
+@@ -1057,7 +1075,10 @@ static uint64_t intel_hda_mmio_read(void *opaque, hwaddr addr, unsigned size)
      IntelHDAState *d = opaque;
      const IntelHDAReg *reg = intel_hda_reg_find(d, addr);
  
@@ -305,7 +315,7 @@ index 3d361a4976..24c4480ae0 100644
  }
  
  static const MemoryRegionOps intel_hda_mmio_ops = {
-@@ -1253,7 +1273,7 @@ static void intel_hda_class_init_ich9(ObjectClass *klass, const void *data)
+@@ -1253,7 +1274,7 @@ static void intel_hda_class_init_ich9(ObjectClass *klass, const void *data)
      DeviceClass *dc = DEVICE_CLASS(klass);
      PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
  
@@ -11096,6 +11106,919 @@ index 5654d51638..53a11d1c6e 100644
 -                          "pm-smbus", 64);
 +                          "pm-smbus", 32);
  }
+diff --git a/hw/i386/mcp79.c b/hw/i386/mcp79.c
+new file mode 100644
+index 0000000000..90b1ff2fd8
+--- /dev/null
++++ b/hw/i386/mcp79.c
+@@ -0,0 +1,894 @@
++/*
++ * Nvidia MCP79 (GeForce 9400M chipset) stand-in for Apple's Mac mini 3,1
++ * firmware.  There is no public datasheet: this models only what the firmware
++ * was seen to use.  Registers without known behaviour are plain storage.
++ * MACEFI_NVLOG=1 logs the I/O and memory windows.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/timer.h"
++#include "qemu/module.h"
++#include "hw/pci/pci_device.h"
++#include "hw/i2c/smbus_master.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/cpu.h"
++#include "cpu.h"
++#include "hw/misc/mcp79.h"
++#include "hw/pci/pci_bus.h"
++#include "hw/core/irq.h"
++#include "system/system.h"
++#include "hw/southbridge/ich9.h"
++#include "system/address-spaces.h"
++#include "system/reset.h"
++#include "system/runstate.h"
++
++#define TYPE_MCP79_FN "mcp79-fn"
++OBJECT_DECLARE_SIMPLE_TYPE(Mcp79Fn, MCP79_FN)
++
++struct Mcp79Fn {
++    PCIDevice parent_obj;
++    uint16_t did, cls;
++    uint8_t rev, progif;
++    uint32_t bar0;                      /* size of a memory BAR, 0 = none */
++    uint8_t *store;
++    MemoryRegion mr;
++};
++
++static bool nvlog(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        on = getenv("MACEFI_NVLOG") != NULL;
++    }
++    return on;
++}
++
++static unsigned nvpc(void)
++{
++    return current_cpu ? CPU_GET_CLASS(current_cpu)->get_pc(current_cpu) : 0;
++}
++
++/* plain storage window */
++typedef struct NvWin {
++    const char *name;
++    uint32_t size;
++    uint8_t *d;
++    uint64_t (*rd)(struct NvWin *w, hwaddr a, unsigned sz, uint64_t v);
++    void (*wr)(struct NvWin *w, hwaddr a, uint64_t v, unsigned sz);
++    void *opaque;
++} NvWin;
++
++static uint64_t nvwin_read(void *o, hwaddr a, unsigned sz)
++{
++    NvWin *w = o;
++    uint64_t v = ldn_le_p(w->d + a, sz);
++
++    if (w->rd) {
++        v = w->rd(w, a, sz, v);
++    }
++    if (nvlog() && !(w->rd && a == 8) && !(w->size > 0x1000 && a == 0x530)) {        /* the timer is read all the time */
++        fprintf(stderr, "NV %s R%d %03x -> %0*" PRIx64 " pc %x\n", w->name,
++                sz * 8, (unsigned)a, sz * 2, v, nvpc());
++    }
++    return v;
++}
++
++static void nvwin_write(void *o, hwaddr a, uint64_t v, unsigned sz)
++{
++    NvWin *w = o;
++
++    if (nvlog() && !(w->size > 0x1000 && a == 0x530)) {
++        fprintf(stderr, "NV %s W%d %03x <- %0*" PRIx64 " pc %x\n", w->name,
++                sz * 8, (unsigned)a, sz * 2, v, nvpc());
++    }
++    stn_le_p(w->d + a, sz, v);
++    if (w->wr) {
++        w->wr(w, a, v, sz);
++    }
++}
++
++static const MemoryRegionOps nvwin_ops = {
++    .read = nvwin_read,
++    .write = nvwin_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 8,
++               .unaligned = true },
++    .impl = { .min_access_size = 1, .max_access_size = 8,
++              .unaligned = true },
++};
++
++static NvWin *nvwin_new(const char *name, uint32_t size, bool io, hwaddr base,
++                        void *opaque)
++{
++    NvWin *w = g_new0(NvWin, 1);
++    MemoryRegion *mr = g_new(MemoryRegion, 1);
++
++    w->name = name;
++    w->size = size;
++    w->d = g_malloc0(size + 8);
++    w->opaque = opaque;
++    memory_region_init_io(mr, NULL, &nvwin_ops, w, name, size);
++    memory_region_add_subregion_overlap(io ? get_system_io()
++                                           : get_system_memory(), base, mr, 2);
++    return w;
++}
++
++/* nForce SMBus: 0 protocol (starts), 1 status, 2 address, 3 command, 4.. data, 24h count */
++static void nvsmb_write(NvWin *w, hwaddr a, uint64_t v, unsigned sz)
++{
++    I2CBus *bus = w->opaque;
++    uint8_t *d = w->d, addr = d[2] >> 1, cmd = d[3];
++    int r = -1;
++
++    if (a != 0 || !(v & 0x7f)) {
++        return;
++    }
++    switch (v & 0x7f) {
++    case 0x02: case 0x03:
++        r = smbus_quick_command(bus, addr, v & 1);
++        break;
++    case 0x04:
++        r = smbus_send_byte(bus, addr, cmd);
++        break;
++    case 0x05:
++        r = smbus_receive_byte(bus, addr);
++        if (r >= 0) {
++            d[4] = r;
++        }
++        break;
++    case 0x06:
++        r = smbus_write_byte(bus, addr, cmd, d[4]);
++        break;
++    case 0x07:
++        r = smbus_read_byte(bus, addr, cmd);
++        if (r >= 0) {
++            d[4] = r;
++        }
++        break;
++    case 0x08:
++        r = smbus_write_word(bus, addr, cmd, lduw_le_p(d + 4));
++        break;
++    case 0x09:
++        r = smbus_read_word(bus, addr, cmd);
++        if (r >= 0) {
++            stw_le_p(d + 4, r);
++        }
++        break;
++    case 0x0a:
++        r = smbus_write_block(bus, addr, cmd, d + 4, d[0x24] & 31, true);
++        break;
++    case 0x0b:
++        r = smbus_read_block(bus, addr, cmd, d + 4, 32, true, true);
++        if (r >= 0) {
++            d[0x24] = r;
++        }
++        break;
++    }
++    if (nvlog()) {
++        fprintf(stderr, "NVSMB prot %02x addr %02x cmd %02x -> %d\n",
++                (unsigned)v, addr, cmd, r);
++    }
++    d[0] = 0;
++    d[1] = r < 0 ? 0x90 : 0x80;         /* done; 10h = no answer */
++}
++
++/* PM block at 400h: ACPI timer at 8 */
++static uint64_t nvpm_read(NvWin *w, hwaddr a, unsigned sz, uint64_t v)
++{
++    if ((a & ~3) == 8) {
++        uint32_t t = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), 3579545,
++                              NANOSECONDS_PER_SECOND) & 0xffffff;
++        return extract64(t, (a & 3) * 8, sz * 8);
++    }
++    return v;
++}
++
++/*
++ * 500h block: 0 what caused the SMI (write one to clear), 4 the enables; same
++ * bits in both.  10: software, 15: a sleep request in the PM block.
++ * 2Eh is the software SMI port.
++ */
++#define NVSMI_SW    10
++#define NVSMI_SLEEP 15
++static NvWin *nv_smi;
++static uint32_t nvsmi_sts;
++
++static void nvsmi_raise(int why)
++{
++    CPUState *cs;
++
++    nvsmi_sts |= 1u << why;
++    CPU_FOREACH(cs) {
++        cpu_interrupt(cs, CPU_INTERRUPT_SMI);
++    }
++}
++
++static void nvpm_write(NvWin *w, hwaddr a, uint64_t v, unsigned sz)
++{
++    uint16_t cnt = lduw_le_p(w->d + 4);
++
++    if (a < 2) {
++        stw_le_p(w->d, 0);              /* status: write one to clear */
++    }
++    if (a >= 4 && a < 6 && (cnt & 0x2000)) {
++        unsigned typ = (cnt >> 10) & 7;
++
++        stw_le_p(w->d + 4, cnt & ~0x2000);
++        if (ldl_le_p(nv_smi->d + 4) & (1u << NVSMI_SLEEP)) {
++            fprintf(stderr, "NV sleep request, passed to the firmware\n");
++            nvsmi_raise(NVSMI_SLEEP);
++            return;
++        }
++        fprintf(stderr, "NV sleep type %u\n", typ);
++        if (typ >= 6) {
++            qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
++        }
++    }
++}
++
++static uint64_t nvsmi_read(NvWin *w, hwaddr a, unsigned sz, uint64_t v)
++{
++    return a < 4 ? extract64(nvsmi_sts, a * 8, MIN(sz * 8, 32 - a * 8)) : v;
++}
++
++static void nvsmi_write(NvWin *w, hwaddr a, uint64_t v, unsigned sz)
++{
++    if (a < 4) {
++        nvsmi_sts &= ~(uint32_t)(v << (a * 8));
++    }
++    if (a == 0x2e) {
++        fprintf(stderr, "NV SMI command %02x pc %x\n", (unsigned)v & 0xff,
++                nvpc());
++        nvsmi_raise(NVSMI_SW);
++    }
++}
++
++/*
++ * GPIO block at 800h: 4 selects an internal register, 8 reads or writes it.
++ * Register 0 bits 1:0 start something and read as busy until it is done.
++ */
++static uint32_t nv_ind[256];
++
++static uint64_t nvgpio_read(NvWin *w, hwaddr a, unsigned sz, uint64_t v)
++{
++    if (a < 0xb4 && a + sz > 0xb0) {    /* B0h bit 8: ready */
++        v |= a <= 0xb1 && a + sz > 0xb1 ? 1ull << ((0xb1 - a) * 8) : 0;
++    }
++    if (a == 0x84 && sz == 4) {
++        v |= 1u << 30;                  /* ready */
++    }
++    if (a >= 8 && a < 12) {
++        uint32_t r = nv_ind[ldl_le_p(w->d + 4) >> 2 & 0xff];
++
++        return extract64(r, (a & 3) * 8, MIN(sz * 8, 32));
++    }
++    return v;
++}
++
++static void nvgpio_write(NvWin *w, hwaddr a, uint64_t v, unsigned sz)
++{
++    if (a == 8) {
++        uint32_t i = ldl_le_p(w->d + 4) >> 2 & 0xff;
++
++        nv_ind[i] = deposit32(nv_ind[i], 0, sz * 8, v);
++        if (i == 0) {
++            nv_ind[0] &= ~3u;           /* done at once */
++        }
++    }
++}
++
++/*
++ * SMU, the power controller (03.5 BAR 0): its 8051 program is loaded at 1000h
++ * and does not run here.  284h takes a command; the answer is in 2C0h, whose
++ * bit 0 changes each time.
++ */
++/*
++ * Flash chip pins, register 530h: 0 request, 1 chip select (low = selected),
++ * 2 clock, 3 data to the chip, 4 data from the chip, 8 granted.
++ */
++static struct {
++    uint32_t pins, count;               /* bits clocked since select */
++    uint8_t in, out, cmd[4], data[256];
++} nvspi;
++
++static bool nvspi_reads(uint8_t op)
++{
++    return op == 0x03 || op == 0x05 || op == 0x9f || op == 0xab || op == 0x90;
++}
++
++/*
++ * While bit 8 of register 540h is set, the chipset turns a plain memory write
++ * to the flash addresses into a program command.
++ */
++static MemoryRegion *nv_flash_wr;
++
++static uint64_t nvflash_read(void *o, hwaddr a, unsigned size)
++{
++    uint8_t b[8] = { 0 };
++
++    macefi_flash_op(0x03, a, b, size);
++    return ldq_le_p(b);
++}
++
++static void nvflash_write(void *o, hwaddr a, uint64_t v, unsigned size)
++{
++    for (unsigned i = 0; i < size; i++) {
++        uint8_t b = v >> (8 * i);
++
++        macefi_flash_op(0x06, 0, NULL, 0);
++        macefi_flash_op(0x02, a + i, &b, 1);
++    }
++}
++
++static const MemoryRegionOps nvflash_ops = {
++    .read = nvflash_read,
++    .write = nvflash_write,
++    .valid = { .min_access_size = 1, .max_access_size = 8 },
++    .impl = { .min_access_size = 1, .max_access_size = 8 },
++};
++
++static void nvspi_write(NvWin *w)
++{
++    uint32_t v = ldl_le_p(w->d + 0x530), was = nvspi.pins;
++    uint8_t op = nvspi.cmd[0];
++    bool addr = op != 0x05 && op != 0x9f && op != 0x01;
++    uint32_t a = nvspi.cmd[1] << 16 | nvspi.cmd[2] << 8 | nvspi.cmd[3];
++    unsigned head = addr ? 4 : 1;
++
++    v &= ~0x110u;
++    if ((was & 2) && !(v & 2)) {                    /* selected */
++        memset(&nvspi, 0, sizeof(nvspi));
++    } else if (!(was & 2) && (v & 2)) {             /* released: do it */
++        unsigned n = nvspi.count / 8;
++
++        if (n && !nvspi_reads(op)) {
++            macefi_flash_op(op, a, nvspi.data, n > head ? n - head : 0);
++        }
++    } else if (!(v & 2) && !(was & 4) && (v & 4)) { /* clock goes up */
++        unsigned byte = nvspi.count / 8, bit = nvspi.count % 8;
++
++        if (bit == 0 && byte >= head && nvspi_reads(op)) {
++            uint8_t b[4] = { 0 };
++
++            if (op == 0x03) {
++                b[0] = address_space_ldub(&address_space_memory,
++                        0xffc00000 | ((a + byte - head) & 0x3fffff),
++                        MEMTXATTRS_UNSPECIFIED, NULL);
++                nvspi.out = b[0];
++            } else {
++                macefi_flash_op(op, a, b, 4);
++                nvspi.out = b[op == 0x05 ? 0 : (byte - head) & 3];
++            }
++        }
++        nvspi.in = nvspi.in << 1 | (v >> 3 & 1);
++        if (nvspi.out & 0x80) {
++            v |= 0x10;
++        }
++        nvspi.out <<= 1;
++        if (bit == 7) {
++            if (byte < head || byte < 1) {
++                nvspi.cmd[byte] = nvspi.in;
++            } else if (byte - head < sizeof(nvspi.data)) {
++                nvspi.data[byte - head] = nvspi.in;
++            }
++        }
++        nvspi.count++;
++    }
++    nvspi.pins = v;
++    stl_le_p(w->d + 0x530, v | (v & 1 ? 0x100 : 0));
++}
++
++static void nvsmu_write(NvWin *w, hwaddr a, uint64_t v, unsigned sz)
++{
++    if (a == 0x530) {
++        nvspi_write(w);
++    }
++    if (a == 0x540) {
++        memory_region_set_enabled(nv_flash_wr, ldl_le_p(w->d + 0x540) & 0x100);
++    }
++    if (a == 0x284) {
++        w->d[0x2c0] ^= 1;
++        fprintf(stderr, "NV SMU command %08x\n", (unsigned)v);
++    }
++}
++
++static void mcp79_fn_realize(PCIDevice *d, Error **errp)
++{
++    Mcp79Fn *s = MCP79_FN(d);
++
++    pci_set_word(d->config + PCI_DEVICE_ID, s->did);
++    pci_set_word(d->config + PCI_CLASS_DEVICE, s->cls);
++    d->config[PCI_CLASS_PROG] = s->progif;
++    d->config[PCI_REVISION_ID] = s->rev;
++    pci_set_long(d->config + PCI_SUBSYSTEM_VENDOR_ID, 0x00b110de);
++    memset(d->wmask + 0x40, 0xff, pci_config_size(d) - 0x40);
++    if (s->did == 0x0aa2) {                     /* SMBus and PM bases */
++        memset(d->wmask + 0x10, 0xff, 0x18);
++    }
++    if (s->bar0) {
++        NvWin *w = g_new0(NvWin, 1);
++
++        w->name = g_strdup_printf("%04x", s->did);
++        w->size = s->bar0;
++        w->d = g_malloc0(s->bar0 + 8);
++        if (s->did == 0x0aa3) {
++            w->wr = nvsmu_write;
++        }
++        memory_region_init_io(&s->mr, OBJECT(d), &nvwin_ops, w, w->name,
++                              s->bar0);
++        pci_register_bar(d, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mr);
++    }
++}
++
++static const Property mcp79_fn_props[] = {
++    DEFINE_PROP_UINT16("did", Mcp79Fn, did, 0),
++    DEFINE_PROP_UINT16("cls", Mcp79Fn, cls, PCI_CLASS_MEMORY_RAM),
++    DEFINE_PROP_UINT8("rev", Mcp79Fn, rev, 0xb2),
++    DEFINE_PROP_UINT8("progif", Mcp79Fn, progif, 0),
++    DEFINE_PROP_UINT32("bar0", Mcp79Fn, bar0, 0),
++};
++
++/*
++ * 01.4: 70h-7Ch describe the four DIMM slots (bit 31 second rank, 30:29 bank
++ * bits, 28:24 row bits, 23:20 column bits, 0 enable).  88h counts memory in
++ * 128 MB units: 7:0 end of low memory (written by the firmware), and from the
++ * chip itself 16:8 end of all memory if it goes above 4 GB, 26:18 the total.
++ */
++static uint32_t mcp79_fn_config_read(PCIDevice *d, uint32_t a, int n)
++{
++    if (d->devfn == PCI_DEVFN(1, 4) && (a & ~3u) == 0x88) {
++        uint32_t low = d->config[0x88], total = 0;
++
++        for (int i = 0x70; i < 0x80; i += 4) {
++            uint32_t c = pci_get_long(d->config + i);
++            int bits = extract32(c, 29, 2) + extract32(c, 24, 5) +
++                       extract32(c, 20, 4) + (c >> 31) + 3;
++
++            if ((c & 1) && bits >= 27 && bits < 36) {
++                total += 1u << (bits - 27);
++            }
++        }
++        pci_set_long(d->config + 0x88, low | total << 18 |
++                     (low && total > low ? (32 + total - low) << 8 : 0));
++    }
++    return pci_default_read_config(d, a, n);
++}
++
++static PCIBus *nv_bus;
++
++/*
++ * Interrupt routing: 60h-9Bh of function 3.1 is one byte for each source,
++ * as Apple's ACPI table uses it (PIRQ region of IMAP). 0 is off, some codes
++ * mean an I/O APIC input above 15 and the rest are the old IRQ numbers.
++ */
++#define NVIRQ_N 0x3c
++static bool nvirq_level[NVIRQ_N];
++
++static void nvirq_update(void)
++{
++    static const uint8_t code[8] = { 3, 4, 6, 12, 8, 13, 2, 1 };   /* 16-23 */
++    static uint32_t driven;
++    ICH9LPCState *lpc = ICH9_LPC_DEVICE(nv_bus->devices[PCI_DEVFN(0x1f, 0)]);
++    const uint8_t *route = nv_bus->devices[PCI_DEVFN(3, 1)]->config + 0x60;
++    uint32_t now = 0, changed;
++
++    for (int i = 0; i < NVIRQ_N; i++) {
++        int gsi = route[i] & 15;
++
++        if (!nvirq_level[i] || !gsi) {
++            continue;
++        }
++        for (int k = 0; k < ARRAY_SIZE(code); k++) {
++            if (code[k] == (route[i] & 15)) {
++                gsi = 16 + k;
++            }
++        }
++        now |= 1u << gsi;
++    }
++    changed = now ^ driven;
++    driven = now;
++    for (int g = 0; g < 24; g++) {
++        if (changed & (1u << g)) {
++            qemu_set_irq(lpc->gsi[g], now >> g & 1);
++        }
++    }
++}
++
++static void nvirq_set(void *opaque, int n, int level)
++{
++    nvirq_level[n] = level;
++    nvirq_update();
++}
++
++/* which byte a device on bus 0 uses: the _PRT of Apple's table */
++static int nvirq_map(PCIDevice *d, int pin)
++{
++    switch (PCI_SLOT(d->devfn)) {
++    case 0x03: return pin ? 0x0f : 0x0e;        /* SMU : SMBus */
++    case 0x04: return pin ? 0x09 : 0x08;        /* USB 2 : USB 1.1 */
++    case 0x06: return pin ? 0x0b : 0x0a;
++    case 0x08: return 0x10;                     /* sound */
++    case 0x0a: return 0x04;                     /* Ethernet */
++    case 0x0b: return 0x00;                     /* SATA */
++    case 0x10: return 0x11;                     /* graphics */
++    case 0x15: return 0x28 + pin;               /* PCIe */
++    case 0x16: return 0x2c + pin;
++    }
++    return NVIRQ_N - 1;                         /* not wired */
++}
++
++/* bits that start an operation and read as busy until it has finished */
++static void mcp79_fn_config_write(PCIDevice *d, uint32_t a, uint32_t v, int n)
++{
++    static const struct {
++        uint8_t devfn;
++        uint16_t reg;
++        uint32_t mask;
++    } busy[] = {
++        { PCI_DEVFN(1, 3), 0xe4, 0x00800020 },
++        { PCI_DEVFN(1, 3), 0xf0, 0x80008000 },
++        { PCI_DEVFN(1, 4), 0xa8, 0x80000000 },      /* DDR3 mode registers */
++        { PCI_DEVFN(1, 4), 0xac, 0x80000000 },
++        { PCI_DEVFN(1, 4), 0xc8, 0x00000002 },      /* DDR3 precharge */
++        { PCI_DEVFN(1, 4), 0xd8, 0x80000000 },
++        { PCI_DEVFN(1, 4), 0xdc, 0x80000000 },
++        { PCI_DEVFN(1, 5), 0x40, 0x80000000 },
++        { PCI_DEVFN(1, 5), 0x54, 0x80000000 },
++        { PCI_DEVFN(1, 6), 0x050, 0x00800080 },     /* DQS training */
++        { PCI_DEVFN(1, 6), 0x054, 0x000000ff },
++        { PCI_DEVFN(1, 6), 0x310, 0x00002020 },
++        { PCI_DEVFN(1, 6), 0x314, 0x000000ff },
++    };
++
++    pci_default_write_config(d, a, v, n);
++    if (d->devfn == PCI_DEVFN(1, 5) && (a & ~3u) == 0x54 &&
++        (pci_get_long(d->config + 0x54) & 0x80000000)) {
++        /*
++         * Read training: one test read at the delay in bits 11:0; 58h and 5Ch
++         * hold one "read back right" bit per data line.  Reads work from 128h.
++         */
++        int t = sextract32(pci_get_long(d->config + 0x54), 0, 12);
++        uint32_t ok = t >= 0x128 || t < -0x400 ? 0xffffffff : 0;
++
++        pci_set_long(d->config + 0x58, ok);
++        pci_set_long(d->config + 0x5c, ok);
++    }
++    for (int i = 0; i < ARRAY_SIZE(busy); i++) {
++        if (busy[i].devfn == d->devfn && busy[i].reg == (a & ~3u)) {
++            uint8_t *r = d->config + busy[i].reg;
++
++            pci_set_long(r, pci_get_long(r) & ~busy[i].mask);
++        }
++    }
++    if (d->devfn == PCI_DEVFN(3, 1) && a < 0x60 + NVIRQ_N && a + n > 0x60) {
++        nvirq_update();
++    }
++}
++
++static void mcp79_fn_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    k->realize = mcp79_fn_realize;
++    k->config_write = mcp79_fn_config_write;
++    k->config_read = mcp79_fn_config_read;
++    k->vendor_id = 0x10de;
++    k->device_id = 0xffff;
++    k->class_id = PCI_CLASS_MEMORY_RAM;
++    dc->desc = "Nvidia MCP79 function";
++    device_class_set_props(dc, mcp79_fn_props);
++}
++
++static void mcp79_fn_init(Object *o)
++{
++    PCI_DEVICE(o)->cap_present |= QEMU_PCI_CAP_EXPRESS;     /* 4 KB of registers */
++}
++
++static const TypeInfo mcp79_fn_info = {
++    .name = TYPE_MCP79_FN,
++    .parent = TYPE_PCI_DEVICE,
++    .instance_size = sizeof(Mcp79Fn),
++    .instance_init = mcp79_fn_init,
++    .class_init = mcp79_fn_class_init,
++    .interfaces = (const InterfaceInfo[]) {
++        { INTERFACE_PCIE_DEVICE },
++        { },
++    },
++};
++
++static void mcp79_register(void)
++{
++    type_register_static(&mcp79_fn_info);
++}
++type_init(mcp79_register)
++
++
++/*
++ * The chip reads a table from the flash and runs it before the CPU starts.
++ * FFFFFFE4h points to a header whose third dword starts a list of tables (one
++ * per strap setting).  A table is a list of { address, byte mask in the top
++ * byte + address bits 39:32, value }.  FD.FE00xxxx is PCI configuration space
++ * of bus 0, 000200xx is the I/O block at 500h.  The rest is logged only.
++ */
++/*
++ * ACPI embedded controller, part of the SMC: 62h data, 66h status and
++ * command.  It has nothing to report here: every byte reads as 0.
++ */
++static struct {
++    uint8_t state, full;
++} nvec;
++
++static uint64_t nvec_read(void *o, hwaddr a, unsigned sz)
++{
++    if (a == 4) {
++        return nvec.full;               /* bit 0: an answer is waiting */
++    }
++    if (a == 0) {
++        nvec.full = 0;
++        return 0;
++    }
++    return 0xff;
++}
++
++static void nvec_write(void *o, hwaddr a, uint64_t v, unsigned sz)
++{
++    if (a == 4) {
++        nvec.state = v;
++        nvec.full = v == 0x84;          /* what happened? nothing */
++    } else if (a == 0 && nvec.state == 0x80) {
++        nvec.full = 1;                  /* the address to read */
++        nvec.state = 0;
++    }
++}
++
++static const MemoryRegionOps nvec_ops = {
++    .read = nvec_read,
++    .write = nvec_write,
++    .valid = { .min_access_size = 1, .max_access_size = 1 },
++};
++
++static void mcp79_reset(void *o)
++{
++    uint8_t e[12];
++    uint32_t at = address_space_ldl_le(&address_space_memory, 0xffffffe4,
++                                       MEMTXATTRS_UNSPECIFIED, NULL);
++    int n = 0;
++
++    for (int i = 0; i < 256; i++) {
++        PCIDevice *d = pci_find_device(nv_bus, 0, i);
++
++        if (d && object_dynamic_cast(OBJECT(d), TYPE_MCP79_FN)) {
++            memset(d->config + 0x40, 0, pci_config_size(d) - 0x40);
++        }
++    }
++    memset(nv_smi->d, 0, nv_smi->size);
++    nvsmi_sts = 0;
++    nvec.state = nvec.full = 0;
++    {
++        /*
++         * Clocks after power-on.  7Ch: 25 MHz x [15:8] / [7:0] = 266.67 MHz;
++         * 4Ch: that x [16:9] / [8:0] >> [31:30] = bus clock, 266.67 MHz (FSB
++         * 1066).  C8h = 0: memory at the same clock (DDR3-1066).
++         */
++        PCIDevice *d = pci_find_device(nv_bus, 0, PCI_DEVFN(3, 3));
++
++        pci_set_long(d->config + 0x7c, 0x00002003);
++        pci_set_long(d->config + 0x4c, 0x80008010);
++        /* board strap, bits 22:21: 00 LPC flash, 10 SPI flash */
++        d = pci_find_device(nv_bus, 0, PCI_DEVFN(3, 0));
++        pci_set_long(d->config + 0x88, 0x00400000);
++    }
++    at = address_space_ldl_le(&address_space_memory, at + 16,
++                              MEMTXATTRS_UNSPECIFIED, NULL);
++    for (; at >= 0xffc00000 && at < 0xfffffff0 && n < 1000; at += 12, n++) {
++        uint32_t lo, hi, v;
++
++        address_space_read(&address_space_memory, at, MEMTXATTRS_UNSPECIFIED,
++                           e, sizeof(e));
++        lo = ldl_le_p(e);
++        hi = ldl_le_p(e + 4);
++        v = ldl_le_p(e + 8);
++        if (lo == 0xffffffff) {
++            break;
++        }
++        for (int b = 0; b < 4; b++) {
++            if (!(hi >> 24 & (1 << b))) {
++                continue;
++            }
++            if ((hi & 0xff) == 0xfd && (lo >> 16) == 0xfe00) {
++                PCIDevice *d = pci_find_device(nv_bus, 0, lo >> 8 & 0xff);
++
++                if (d) {
++                    d->config[(lo & 0xfc) + b] = v >> (8 * b);
++                }
++            } else if (!(hi & 0xff) && (lo & ~0xffu) == 0x20000) {
++                nv_smi->d[(lo & 0xfc) + b] = v >> (8 * b);
++            }
++        }
++        if (nvlog()) {
++            fprintf(stderr, "NV table %02x.%08x mask %x <- %08x\n", hi & 0xff,
++                    lo, hi >> 24, v);
++        }
++    }
++    fprintf(stderr, "NV chipset table: %d entries\n", n);
++}
++
++/* DDR3-1066 CL7 SO-DIMM of 1, 2 or 4 GB */
++void mcp79_spd(uint8_t *d, int gb, int slot)
++{
++    static const uint8_t spd[64] = {
++        0x92, 0x10, 0x0b, 0x03, 0x02, 0x11, 0x00, 0x01, 0x03, 0x52, 0x01, 0x08,
++        0x0f, 0x00, 0x1c, 0x00, 0x69, 0x78, 0x69, 0x3c, 0x69, 0x11, 0x2c, 0x95,
++        0x70, 0x03, 0x3c, 0x3c, 0x01, 0x2c, 0x83, 0x05,
++        [60] = 0x0f, 0x11, 0x05,
++    };
++    uint16_t crc = 0;
++    char part[19];
++
++    memset(d, 0, 256);
++    memcpy(d, spd, sizeof(spd));
++    if (gb > 1) {
++        d[7] = 0x09;                    /* two ranks */
++    }
++    if (gb > 2) {
++        d[4] = 0x03;                    /* 2 Gbit chips */
++        d[5] = 0x19;
++        d[24] = 0x00;
++        d[25] = 0x05;
++    }
++    d[117] = 0x80;
++    d[118] = 0xce;
++    d[120] = 0x09;
++    d[121] = 0x15;
++    d[125] = slot + 1;
++    for (int i = 0; i < 117; i++) {
++        crc ^= d[i] << 8;
++        for (int b = 0; b < 8; b++) {
++            crc = crc & 0x8000 ? crc << 1 ^ 0x1021 : crc << 1;
++        }
++    }
++    stw_le_p(d + 126, crc);
++    snprintf(part, sizeof(part), "QEMU-DDR3-%dGB    ", gb);
++    memcpy(d + 128, part, 18);
++}
++
++/* the Intel parts that QEMU's board is built on do not exist on this one */
++static uint32_t mcp79_hidden_read(PCIDevice *d, uint32_t a, int n)
++{
++    return ~0u;
++}
++
++static void mcp79_hidden_write(PCIDevice *d, uint32_t a, uint32_t v, int n)
++{
++}
++
++/* standard controllers (SATA, USB, audio, PCIe) get this chipset's numbers */
++static void mcp79_machine_done(Notifier *n, void *data)
++{
++    /* interrupt pins as Apple's ACPI table expects them */
++    static const struct {
++        uint8_t devfn, pin;
++    } pins[] = {
++        { PCI_DEVFN(0x03, 2), 1 }, { PCI_DEVFN(0x03, 5), 2 },
++        { PCI_DEVFN(0x04, 0), 1 }, { PCI_DEVFN(0x04, 1), 2 },
++        { PCI_DEVFN(0x06, 0), 1 }, { PCI_DEVFN(0x06, 1), 2 },
++    };
++    static const struct {
++        uint8_t devfn;
++        uint16_t did;
++    } ids[] = {
++        { PCI_DEVFN(0x04, 0), 0x0aa5 }, { PCI_DEVFN(0x04, 1), 0x0aa6 },
++        { PCI_DEVFN(0x06, 0), 0x0aa7 }, { PCI_DEVFN(0x06, 1), 0x0aa9 },
++        { PCI_DEVFN(0x08, 0), 0x0ac0 }, { PCI_DEVFN(0x0b, 0), 0x0ab9 },
++        { PCI_DEVFN(0x10, 0), 0x0aa0 }, { PCI_DEVFN(0x15, 0), 0x0ac6 },
++        { PCI_DEVFN(0x16, 0), 0x0ac7 },
++    };
++
++    for (int i = 0; i < ARRAY_SIZE(ids); i++) {
++        PCIDevice *d = nv_bus->devices[ids[i].devfn];
++
++        if (d) {
++            pci_set_word(d->config + PCI_VENDOR_ID, 0x10de);
++            pci_set_word(d->config + PCI_DEVICE_ID, ids[i].did);
++            d->config[PCI_REVISION_ID] = 0xb1;
++        }
++    }
++    for (int i = 0; i < ARRAY_SIZE(pins); i++) {
++        PCIDevice *d = nv_bus->devices[pins[i].devfn];
++
++        if (d) {
++            pci_config_set_interrupt_pin(d->config, pins[i].pin);
++        }
++    }
++    pci_bus_irqs(nv_bus, nvirq_set, NULL, NVIRQ_N);
++    pci_bus_map_irqs(nv_bus, nvirq_map);
++    for (int i = PCI_DEVFN(0x1f, 0); i <= PCI_DEVFN(0x1f, 7); i++) {
++        PCIDevice *d = nv_bus->devices[i];
++
++        if (d) {
++            d->config_read = mcp79_hidden_read;
++            d->config_write = mcp79_hidden_write;
++        }
++    }
++}
++
++void mcp79_create(PCIBus *bus, I2CBus *smbus)
++{
++    static Notifier done = { .notify = mcp79_machine_done };
++
++    nv_bus = bus;
++    qemu_add_machine_init_done_notifier(&done);
++    static const struct {
++        uint8_t dev, fn;
++        uint16_t did, cls;
++        uint8_t multi;
++    } f[] = {
++        { 0x00, 1, 0x0a88, PCI_CLASS_MEMORY_RAM, 0 },
++        { 0x01, 0, 0x0a8d, PCI_CLASS_MEMORY_RAM, 1 },
++        { 0x01, 1, 0x0a8e, PCI_CLASS_MEMORY_RAM, 1 },
++        { 0x01, 2, 0x0a8f, PCI_CLASS_MEMORY_RAM, 1 },
++        { 0x01, 3, 0x0a90, PCI_CLASS_MEMORY_RAM, 1 },
++        { 0x01, 4, 0x0a91, PCI_CLASS_MEMORY_RAM, 1 },
++        { 0x01, 5, 0x0a92, PCI_CLASS_MEMORY_RAM, 1 },
++        { 0x01, 6, 0x0a93, PCI_CLASS_MEMORY_RAM, 1 },
++        { 0x02, 0, 0x0a94, PCI_CLASS_MEMORY_RAM, 1 },
++        { 0x02, 1, 0x0a95, PCI_CLASS_MEMORY_RAM, 1 },
++        { 0x02, 2, 0x0a96, PCI_CLASS_MEMORY_RAM, 1 },
++        { 0x02, 3, 0x0a97, PCI_CLASS_MEMORY_RAM, 1 },
++        { 0x02, 4, 0x0a98, PCI_CLASS_MEMORY_RAM, 1 },
++        { 0x03, 0, 0x0aae, PCI_CLASS_BRIDGE_ISA, 1 },
++        { 0x03, 1, 0x0aa4, PCI_CLASS_MEMORY_RAM, 1 },
++        { 0x03, 2, 0x0aa2, PCI_CLASS_SERIAL_SMBUS, 1 },
++        { 0x03, 3, 0x0a89, PCI_CLASS_MEMORY_RAM, 1 },
++        { 0x03, 4, 0x0a98, PCI_CLASS_MEMORY_RAM, 1 },
++        { 0x03, 5, 0x0aa3, 0x0b40, 1 },
++        /* no model of the network part, and the firmware waits for it: leave it out
++        { 0x0a, 0, 0x0ab0, PCI_CLASS_NETWORK_ETHERNET, 1 }, */
++        { 0x0a, 1, 0x0ab1, PCI_CLASS_MEMORY_RAM, 0 },
++    };
++    NvWin *w;
++    PCIDevice *host = pci_find_device(bus, 0, 0);
++
++    host->cap_present |= QEMU_PCI_CAP_MULTIFUNCTION;
++    host->config[PCI_HEADER_TYPE] |= PCI_HEADER_TYPE_MULTI_FUNCTION;
++    for (int i = 0; i < ARRAY_SIZE(f); i++) {
++        PCIDevice *d = pci_new_multifunction(PCI_DEVFN(f[i].dev, f[i].fn),
++                                             TYPE_MCP79_FN);
++
++        qdev_prop_set_uint16(DEVICE(d), "did", f[i].did);
++        qdev_prop_set_uint16(DEVICE(d), "cls", f[i].cls);
++        if (f[i].did == 0x0aa3) {
++            qdev_prop_set_uint32(DEVICE(d), "bar0", 0x80000);
++        }
++        pci_realize_and_unref(d, bus, &error_fatal);
++    }
++    nv_flash_wr = g_new(MemoryRegion, 1);
++    memory_region_init_io(nv_flash_wr, NULL, &nvflash_ops, NULL, "mcp79-flash",
++                          0x400000);
++    memory_region_add_subregion_overlap(get_system_memory(), 0xffc00000,
++                                        nv_flash_wr, 100);
++    memory_region_set_enabled(nv_flash_wr, false);
++    for (int i = 0; i < 2; i++) {       /* 62h and 66h, not 64h */
++        MemoryRegion *ec = g_new(MemoryRegion, 1), *al = g_new(MemoryRegion, 1);
++
++        memory_region_init_io(ec, NULL, &nvec_ops, NULL, "mcp79-ec", 5);
++        memory_region_init_alias(al, NULL, "mcp79-ec-port", ec, i * 4, 1);
++        memory_region_add_subregion_overlap(get_system_io(), 0x62 + i * 4, al,
++                                            1);
++    }
++    w = nvwin_new("PM", 0x100, true, 0x400, NULL);
++    w->rd = nvpm_read;
++    w->wr = nvpm_write;
++    w = nvwin_new("SMI", 0x100, true, 0x500, NULL);
++    w->wr = nvsmi_write;
++    w->rd = nvsmi_read;
++    nv_smi = w;
++    qemu_register_reset(mcp79_reset, NULL);
++    w = nvwin_new("GPIO", 0x100, true, 0x800, NULL);
++    w->rd = nvgpio_read;
++    w->wr = nvgpio_write;
++    nvwin_new("SMB0", 0x40, true, 0xb00, smbus)->wr = nvsmb_write;
++    nvwin_new("SMB1", 0x40, true, 0xa00, smbus)->wr = nvsmb_write;
++}
+diff --git a/hw/i386/meson.build b/hw/i386/meson.build
+index b611fbb5a7..a307cba8a3 100644
+--- a/hw/i386/meson.build
++++ b/hw/i386/meson.build
+@@ -17,7 +17,7 @@ i386_ss.add(when: 'CONFIG_I440FX', if_true: files('pc_piix.c'))
+ i386_ss.add(when: 'CONFIG_ISAPC', if_true: files('isapc.c'))
+ i386_ss.add(when: 'CONFIG_MICROVM', if_true: files('x86-common.c', 'microvm.c', 'acpi-microvm.c', 'microvm-dt.c'))
+ i386_ss.add(when: 'CONFIG_NITRO_ENCLAVE', if_true: files('nitro_enclave.c'))
+-i386_ss.add(when: 'CONFIG_Q35', if_true: files('pc_q35.c'))
++i386_ss.add(when: 'CONFIG_Q35', if_true: files('pc_q35.c', 'mcp79.c'))
+ i386_ss.add(when: 'CONFIG_VMMOUSE', if_true: files('vmmouse.c'))
+ i386_ss.add(when: 'CONFIG_VMPORT', if_true: files('vmport.c'))
+ i386_ss.add(when: 'CONFIG_VTD', if_true: files('intel_iommu.c'))
 diff --git a/hw/i386/pc.c b/hw/i386/pc.c
 index f064aa2b3e..6d3172a15a 100644
 --- a/hw/i386/pc.c
@@ -11148,18 +12071,19 @@ index f064aa2b3e..6d3172a15a 100644
      cpu_synchronize_all_post_reset();
  }
 diff --git a/hw/i386/pc_q35.c b/hw/i386/pc_q35.c
-index 6c1e4eff5f..3a3c1512fd 100644
+index 6c1e4eff5f..04a8edd10a 100644
 --- a/hw/i386/pc_q35.c
 +++ b/hw/i386/pc_q35.c
-@@ -34,6 +34,7 @@
+@@ -34,6 +34,8 @@
  #include "hw/char/parallel-isa.h"
  #include "hw/core/loader.h"
  #include "hw/i2c/smbus_eeprom.h"
 +#include "system/reset.h"
++#include "hw/misc/mcp79.h"
  #include "hw/rtc/mc146818rtc.h"
  #include "system/tcg.h"
  #include "system/kvm.h"
-@@ -128,6 +129,124 @@ static int ehci_create_ich9_with_companions(PCIBus *bus, int slot)
+@@ -128,6 +130,124 @@ static int ehci_create_ich9_with_companions(PCIBus *bus, int slot)
      return 0;
  }
  
@@ -11284,7 +12208,7 @@ index 6c1e4eff5f..3a3c1512fd 100644
  /* PC hardware initialisation */
  static void pc_q35_init(MachineState *machine)
  {
-@@ -165,6 +284,11 @@ static void pc_q35_init(MachineState *machine)
+@@ -165,6 +285,11 @@ static void pc_q35_init(MachineState *machine)
          lowmem = 0xb0000000;
      }
  
@@ -11296,7 +12220,7 @@ index 6c1e4eff5f..3a3c1512fd 100644
      /* Handle the machine opt max-ram-below-4g.  It is basically doing
       * min(qemu limit, user limit).
       */
-@@ -209,6 +333,31 @@ static void pc_q35_init(MachineState *machine)
+@@ -209,6 +334,32 @@ static void pc_q35_init(MachineState *machine)
      memory_region_init(pci_memory, NULL, "pci", UINT64_MAX);
      pc_memory_init(pcms, system_memory, pci_memory, pci_hole64_size);
  
@@ -11304,8 +12228,9 @@ index 6c1e4eff5f..3a3c1512fd 100644
 +    {
 +        MemoryRegion *car = g_new(MemoryRegion, 1);
 +        memory_region_init_ram(car, NULL, "macefi.car", 0x20000, &error_fatal);
-+        memory_region_add_subregion_overlap(get_system_memory(), 0xffce0000,
-+                                            car, 1);
++        memory_region_add_subregion_overlap(get_system_memory(),
++                                            getenv("MACEFI_MCP79") ?
++                                            0xffae0000 : 0xffce0000, car, 1);
 +        {
 +            MemoryRegion *cm = g_new(MemoryRegion, 1);
 +            memory_region_init_io(cm, NULL, &macefi_cmos_ops, NULL,
@@ -11328,7 +12253,16 @@ index 6c1e4eff5f..3a3c1512fd 100644
      object_property_add_child(OBJECT(machine), "q35", phb);
      object_property_set_link(phb, PCI_HOST_PROP_RAM_MEM,
                               OBJECT(machine->ram), NULL);
-@@ -317,7 +466,47 @@ static void pc_q35_init(MachineState *machine)
+@@ -291,6 +442,8 @@ static void pc_q35_init(MachineState *machine)
+ 
+         /* ahci and SATA device, for q35 1 ahci controller is built-in */
+         pdev = pci_create_simple_multifunction(pcms->pcibus,
++                                               getenv("MACEFI_MCP79") ?
++                                               PCI_DEVFN(0x0b, 0) :
+                                                PCI_DEVFN(ICH9_SATA1_DEV,
+                                                          ICH9_SATA1_FUNC),
+                                                "ich9-ahci");
+@@ -317,7 +470,53 @@ static void pc_q35_init(MachineState *machine)
                                                TYPE_ICH9_SMB_DEVICE);
          pcms->smbus = I2C_BUS(qdev_get_child_bus(DEVICE(smb), "i2c"));
  
@@ -11369,10 +12303,16 @@ index 6c1e4eff5f..3a3c1512fd 100644
 +                d[64] = 0xce; /* module maker */
 +                memcpy(d + 73, part, 13);
 +                d[95] = n + 1;
++                if (getenv("MACEFI_MCP79")) {
++                    mcp79_spd(d, gb, n / 2);
++                }
 +            }
 +            /* empty sockets must not answer */
 +            smbus_eeprom_init_one(pcms->smbus, 0x50, eeprom);
 +            smbus_eeprom_init_one(pcms->smbus, 0x52, eeprom + 2 * 256);
++            if (getenv("MACEFI_MCP79")) {
++                mcp79_create(pcms->pcibus, pcms->smbus);
++            }
 +        }
      }
  
@@ -11484,7 +12424,7 @@ index 74e25c60a8..948cbb162f 100644
  
  int apic_msr_read(APICCommonState *s, int index, uint64_t *val)
 diff --git a/hw/isa/lpc_ich9.c b/hw/isa/lpc_ich9.c
-index edf9783ec8..5bd24b7b2b 100644
+index edf9783ec8..6f7247f0b0 100644
 --- a/hw/isa/lpc_ich9.c
 +++ b/hw/isa/lpc_ich9.c
 @@ -30,6 +30,7 @@
@@ -11509,7 +12449,7 @@ index edf9783ec8..5bd24b7b2b 100644
      ich9_cc_update(lpc);
  }
  
-@@ -160,6 +168,311 @@ static void ich9_cc_addr_len(uint64_t *addr, unsigned *len)
+@@ -160,6 +168,342 @@ static void ich9_cc_addr_len(uint64_t *addr, unsigned *len)
      }
  }
  
@@ -11546,6 +12486,7 @@ index edf9783ec8..5bd24b7b2b 100644
 +    { "sst16", { 0xbf, 0x25, 0x41 }, { 0xbf, 0x41 }, 0x1c, 1 },
 +    { "mx16",  { 0xc2, 0x20, 0x15 }, { 0xc2, 0x14 }, 0x00, 256 },
 +    { "st16",  { 0x20, 0x20, 0x15 }, { 0x14, 0x14 }, 0x00, 256 },
++    { "mx32",  { 0xc2, 0x20, 0x16 }, { 0xc2, 0x15 }, 0x00, 256 },
 +}, *macefi_chip = macefi_chips;
 +static bool macefi_full, macefi_wel;
 +static uint8_t macefi_status;
@@ -11611,6 +12552,9 @@ index edf9783ec8..5bd24b7b2b 100644
 +
 +    macefi_flash = flash;
 +    macefi_flash_size = size;
++    if (getenv("MACEFI_MCP79")) {
++        macefi_chip = &macefi_chips[3];
++    }
 +    if (getenv("MACEFI_FLASH")) {
 +        const char *chip = getenv("MACEFI_FLASHCHIP");
 +
@@ -11692,7 +12636,9 @@ index edf9783ec8..5bd24b7b2b 100644
 +        }
 +        break;
 +    case 0x05:                              /* status */
-+        memset(data, macefi_full ? macefi_status | (macefi_wel ? 2 : 0) |
++        /* the Mac mini's firmware checks that the lock bits were stored */
++        memset(data, macefi_full || macefi_chip == &macefi_chips[3] ?
++                     macefi_status | (macefi_wel ? 2 : 0) |
 +                     (now < macefi_busy_until) : 0, n);
 +        break;
 +    case 0x03: case 0x0b:
@@ -11741,6 +12687,8 @@ index edf9783ec8..5bd24b7b2b 100644
 +            }
 +            address_space_write_rom(&address_space_memory, base,
 +                                    MEMTXATTRS_UNSPECIFIED, buf, len);
++            /* a chipset's write window may hide the ROM from that call */
++            memcpy(macefi_flash + a, buf, MIN(len, macefi_flash_size - a));
 +        } else {
 +            memset(buf, 0xff, sizeof(buf));
 +            for (uint32_t o = 0; o < len; o += sizeof(buf)) {
@@ -11748,6 +12696,7 @@ index edf9783ec8..5bd24b7b2b 100644
 +                                        MEMTXATTRS_UNSPECIFIED, buf,
 +                                        sizeof(buf));
 +            }
++            memset(macefi_flash + a, 0xff, len);
 +        }
 +        macefi_nv_save(a, len);
 +        if (macefi_full) {
@@ -11776,11 +12725,33 @@ index edf9783ec8..5bd24b7b2b 100644
 +        macefi_wel = false;
 +    }
 +    if (!macefi_full && getenv("MACEFI_SPI")) {
-+        fprintf(stderr, "SPI op %02x addr %06x n %u\n", op, a, n);
++        fprintf(stderr, "SPI op %02x addr %06x n %u data %02x %02x %02x %02x\n",
++                op, a, n, data[0], data[1], data[2], data[3]);
 +    }
 +done:
 +    c[SPI_SSFS] |= why && strstr(why, "chipset") ? 0x0c : 4;    /* done */
 +    c[SPI_SSFS + 1] &= ~2;
++}
++
++/* one flash command from a chipset that drives the pins itself (Nvidia) */
++void macefi_flash_op(uint8_t op, uint32_t addr, uint8_t *data, unsigned n)
++{
++    static uint8_t c[0x4000];
++
++    if (!macefi_flash) {
++        return;
++    }
++    n = MIN(n, 64);
++    c[SPI_OPMENU] = op;
++    pci_set_long(c + SPI_FADDR, addr);
++    if (n) {
++        memcpy(c + SPI_FDATA, data, n);
++    }
++    pci_set_long(c + SPI_SSFS, (n ? (1 << 14 | (n - 1) << 8) : 0) << 8);
++    macefi_spi_go(c);
++    if (n) {
++        memcpy(data, c + SPI_FDATA, n);
++    }
 +}
 +
 +/* returns true if the write was to the SPI registers and has been handled */
@@ -11821,7 +12792,7 @@ index edf9783ec8..5bd24b7b2b 100644
  /* val: little endian */
  static void ich9_cc_write(void *opaque, hwaddr addr,
                            uint64_t val, unsigned len)
-@@ -168,6 +481,9 @@ static void ich9_cc_write(void *opaque, hwaddr addr,
+@@ -168,6 +512,9 @@ static void ich9_cc_write(void *opaque, hwaddr addr,
  
      trace_ich9_cc_write(addr, val, len);
      ich9_cc_addr_len(&addr, &len);
@@ -11831,7 +12802,7 @@ index edf9783ec8..5bd24b7b2b 100644
      memcpy(lpc->chip_config + addr, &val, len);
      pci_bus_fire_intx_routing_notifier(pci_get_bus(&lpc->d));
      ich9_cc_update(lpc);
-@@ -329,8 +645,22 @@ static PCIINTxRoute ich9_route_intx_pin_to_irq(void *opaque, int pirq_pin)
+@@ -329,8 +676,22 @@ static PCIINTxRoute ich9_route_intx_pin_to_irq(void *opaque, int pirq_pin)
      return route;
  }
  
@@ -11854,7 +12825,7 @@ index edf9783ec8..5bd24b7b2b 100644
      cpu_interrupt(first_cpu, CPU_INTERRUPT_SMI);
  }
  
-@@ -464,6 +794,22 @@ static void ich9_apm_ctrl_changed(uint32_t val, void *arg)
+@@ -464,6 +825,22 @@ static void ich9_apm_ctrl_changed(uint32_t val, void *arg)
  {
      ICH9LPCState *lpc = arg;
  
@@ -11877,7 +12848,7 @@ index edf9783ec8..5bd24b7b2b 100644
      /* ACPI specs 3.0, 4.7.2.5 */
      acpi_pm1_cnt_update(&lpc->pm.acpi_regs,
                          val == ICH9_APM_ACPI_ENABLE,
-@@ -730,6 +1076,12 @@ static void ich9_lpc_realize(PCIDevice *d, Error **errp)
+@@ -730,6 +1107,12 @@ static void ich9_lpc_realize(PCIDevice *d, Error **errp)
          return;
      }
  
@@ -11890,7 +12861,7 @@ index edf9783ec8..5bd24b7b2b 100644
      pci_set_long(d->wmask + ICH9_LPC_PMBASE,
                   ICH9_LPC_PMBASE_BASE_ADDRESS_MASK);
      pci_set_byte(d->wmask + ICH9_LPC_PMBASE,
-@@ -896,7 +1248,7 @@ static void ich9_lpc_class_init(ObjectClass *klass, const void *data)
+@@ -896,7 +1279,7 @@ static void ich9_lpc_class_init(ObjectClass *klass, const void *data)
      k->config_write = ich9_lpc_config_write;
      dc->desc = "ICH9 LPC bridge";
      k->vendor_id = PCI_VENDOR_ID_INTEL;
@@ -12220,10 +13191,20 @@ index bba640f495..61189983e9 100644
      dc->desc = "Intel IOH device id 3420 PCIE Root Port";
      dc->vmsd = &vmstate_ioh3420;
 diff --git a/hw/pci-host/q35.c b/hw/pci-host/q35.c
-index f4556ad03a..78bd9ec1ae 100644
+index f4556ad03a..7cf5aa6d38 100644
 --- a/hw/pci-host/q35.c
 +++ b/hw/pci-host/q35.c
-@@ -549,6 +549,8 @@ static void mch_reset(DeviceState *qdev)
+@@ -474,6 +474,9 @@ static void mch_write_config(PCIDevice *d,
+     MCHPCIState *mch = MCH_PCI_DEVICE(d);
+ 
+     pci_default_write_config(d, address, val, len);
++    if (getenv("MACEFI_MCP79")) {       /* other registers at the same offsets */
++        return;
++    }
+ 
+     if (ranges_overlap(address, len, MCH_HOST_BRIDGE_PAM0,
+                        MCH_HOST_BRIDGE_PAM_SIZE)) {
+@@ -549,6 +552,8 @@ static void mch_reset(DeviceState *qdev)
      PCIDevice *d = PCI_DEVICE(qdev);
      MCHPCIState *mch = MCH_PCI_DEVICE(d);
  
@@ -12232,17 +13213,30 @@ index f4556ad03a..78bd9ec1ae 100644
      pci_set_quad(d->config + MCH_HOST_BRIDGE_PCIEXBAR,
                   MCH_HOST_BRIDGE_PCIEXBAR_DEFAULT);
  
-@@ -567,6 +569,9 @@ static void mch_reset(DeviceState *qdev)
+@@ -567,6 +572,22 @@ static void mch_reset(DeviceState *qdev)
          d->wmask[MCH_HOST_BRIDGE_F_SMBASE] = 0xff;
      }
  
 +    /* CAPID0: no trusted-execution hardware, so no TPM to wait for */
 +    d->config[0xe4] = 0x20;
 +
++    if (getenv("MACEFI_MCP79")) {
++        /* Nvidia MCP79: config space window fixed at f0000000 (64 buses), C0000-FFFFF is RAM */
++        pci_set_quad(d->config + MCH_HOST_BRIDGE_PCIEXBAR, 0xf0000005);
++        memset(d->config + MCH_HOST_BRIDGE_PAM0, 0x33, 7);
++        mch_update(mch);
++        memset(d->config + 0x40, 0, 0xc0);
++        memset(d->wmask + 0x40, 0xff, 0xc0);
++        pci_set_word(d->config + PCI_VENDOR_ID, 0x10de);
++        pci_set_word(d->config + PCI_DEVICE_ID, 0x0a82);
++        d->config[PCI_REVISION_ID] = 0xb1;
++        return;
++    }
++
      mch_update(mch);
  }
  
-@@ -703,7 +708,7 @@ static void mch_class_init(ObjectClass *klass, const void *data)
+@@ -703,7 +724,7 @@ static void mch_class_init(ObjectClass *klass, const void *data)
       * implement integrated graphics, so uses the PCI ID for the 82P35
       * chipset.
       */
@@ -12323,7 +13317,7 @@ index dc3672db52..3e84913ffe 100644
  };
  
 diff --git a/include/hw/southbridge/ich9.h b/include/hw/southbridge/ich9.h
-index 2c35dd0484..a0709e85fc 100644
+index 2c35dd0484..21ba280e9f 100644
 --- a/include/hw/southbridge/ich9.h
 +++ b/include/hw/southbridge/ich9.h
 @@ -191,15 +191,17 @@ struct ICH9LPCState {
@@ -12347,12 +13341,13 @@ index 2c35dd0484..a0709e85fc 100644
  #define ICH9_PMIO_SMI_STS_SWSMI_STS             (1 << 6)
  #define ICH9_PMIO_SMI_STS_PERIODIC_STS          (1 << 14)
  #define ICH9_PMIO_TCO_RLD                       0x60
-@@ -248,4 +250,7 @@ struct ICH9LPCState {
+@@ -248,4 +250,8 @@ struct ICH9LPCState {
  #define ICH9_LPC_SMI_F_CPU_HOTPLUG_BIT          1
  #define ICH9_LPC_SMI_F_CPU_HOT_UNPLUG_BIT       2
  
 +/* Apple EFI support: the firmware image as a writable SPI flash chip */
 +void macefi_flash_init(uint8_t *flash, uint32_t size);
++void macefi_flash_op(uint8_t op, uint32_t addr, uint8_t *data, unsigned n);
 +
  #endif /* HW_SOUTHBRIDGE_ICH9_H */
 diff --git a/target/i386/cpu.c b/target/i386/cpu.c

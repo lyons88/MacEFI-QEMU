@@ -24,6 +24,6 @@ for k in range(H):
     try: cmd('c')
     except socket.timeout: print('not reached'); break
     x=struct.unpack('<17Q',bytes.fromhex(cmd('g')[:272])); s=struct.unpack('<256Q',bytes.fromhex(cmd(f'm{x[7]:x},800')))
-    print('hit',k,'t=%.3f'%time.time(),' '.join(hex(v) for v in s if 0x7d800000<=v<0x7ec80000))
+    print('hit',k,'regs',[hex(v) for v in x[:17]],'t=%.3f'%time.time(),' '.join(hex(v) for v in s if 0x7d800000<=v<0x7ec80000))
     cmd(f'z0,{A:x},1'); cmd('s'); cmd(f'Z0,{A:x},1')
 g.close(); q('qmp_capabilities'); q('quit'); p.wait(); os.path.exists(sk) and os.unlink(sk)

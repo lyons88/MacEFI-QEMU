@@ -13,7 +13,7 @@ Runs Apple's own iMac7,1 (24", Mid 2007) EFI firmware in a patched QEMU on an Ap
 | **8 GB memory** | Fixes the bug that leaves 4 of 8 GB uncached |
 | **Core 2 Extreme X9000** | 2.8 GHz on both cores (Apple's firmware holds it at 1.2 GHz) |
 | **Core 2 Extreme QX9300** | All 4 cores at 2.4 GHz. A real iMac also needs pin changes: [qx9300/README.txt](qx9300/README.txt) |
-| **Mac mini 3,1 with 4 cores** | Apple's Mini firmware starts only 2 of 4 cores. The patched one starts all 4 and boots the Yosemite installer. Its own GeForce 9400M shows the picture, without 3D: [macmini31/README.txt](macmini31/README.txt) |
+| **Mac mini 3,1 with 4 cores** | Apple's Mini firmware starts only 2 of 4 cores. The patched one starts all 4. An installed Yosemite runs to the desktop on the Mini's own GeForce 9400M with Apple's own Nvidia driver; the 3D is drawn by the host's OpenGL: [macmini31/README.txt](macmini31/README.txt) |
 | **Apple's firmware updater** | Writes a whole emulated flash chip |
 
 Known gaps: the emulated Mac goes to sleep but crashes when it wakes, and the graphics need a Mac host.

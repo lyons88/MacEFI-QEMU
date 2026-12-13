@@ -363,7 +363,7 @@ index b3593fe981..26721435a4 100644
 +    select BITBANG_I2C
 +    select DDC
 diff --git a/hw/display/meson.build b/hw/display/meson.build
-index ffecedbf70..a46f96a71f 100644
+index ffecedbf70..14e64267fd 100644
 --- a/hw/display/meson.build
 +++ b/hw/display/meson.build
 @@ -60,6 +60,15 @@ system_ss.add(when: 'CONFIG_XLNX_DISPLAYPORT', if_true: files('xlnx_dp.c'))
@@ -382,17 +382,1973 @@ index ffecedbf70..a46f96a71f 100644
  system_ss.add(when: 'CONFIG_ATI_VGA', if_true: [files('ati.c', 'ati_2d.c', 'ati_dbg.c'), pixman])
  
  system_ss.add(when: [pvg, 'CONFIG_MAC_PVG_PCI'],     if_true: [files('apple-gfx.m', 'apple-gfx-pci.m')])
-@@ -143,3 +152,4 @@ endif
+@@ -143,3 +152,11 @@ endif
  system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_lcdc.c'))
  
  modules += { 'hw-display': hw_display_modules }
-+system_ss.add(when: 'CONFIG_RADEON_JUNIPER', if_true: files('nv_mcp79.c'))
++# nv-mcp79: the 3D engine draws with OpenGL 4.1
++nv_deps = []
++if host_os == 'darwin'
++  nv_deps += dependency('appleframeworks', modules: ['OpenGL'])
++else
++  nv_deps += opengl
++endif
++system_ss.add(when: 'CONFIG_RADEON_JUNIPER', if_true: [files('nv_mcp79.c', 'nv_sh.c'), nv_deps])
+diff --git a/hw/display/nv_2d.c.inc b/hw/display/nv_2d.c.inc
+new file mode 100644
+index 0000000000..8f0c333e14
+--- /dev/null
++++ b/hw/display/nv_2d.c.inc
+@@ -0,0 +1,610 @@
++/*
++ * GeForce 9400M: surfaces in GPU memory, the 2D engine (class 502d) and the copy engine (class 5039).
++ * Commands and fields: Nvidia's public cl502d.h and cl5039.h. Drawn by the CPU; no host graphics needed.
++ */
++
++/* ---- memory ---- */
++static uint8_t *nv_host(uint64_t at)            /* host address of a system memory address, NULL: no memory there */
++{
++    hwaddr x, l = 4;
++    MemoryRegion *mr;
++
++    if (at == ~0ULL) {
++        return NULL;
++    }
++    RCU_READ_LOCK_GUARD();
++    mr = address_space_translate(&address_space_memory, at, &x, &l, true, MEMTXATTRS_UNSPECIFIED);
++    return memory_region_is_ram(mr) ? (uint8_t *)memory_region_get_ram_ptr(mr) + x : NULL;
++}
++
++static void nv_3d_sync(NvacState *s);
++static void nv_3d_touch(NvacState *s, uint64_t page);
++
++typedef struct NvSurf {
++    uint64_t obj, base;                         /* DMA object, offset in it */
++    uint64_t inst;
++    bool flat;                                  /* plain lines */
++    uint32_t pitch, bh, bd, z, fmt, bpp;        /* pitch in bytes; block height and depth in gobs (64 bytes x 4 lines) */
++    uint64_t page[32];
++    uint8_t *host[32];
++} NvSurf;
++
++static uint8_t *nv_sptr(NvacState *s, NvSurf *f, uint64_t off)
++{
++    uint64_t a = f->base + off, p = a >> 12;
++    int i = p & 31;
++
++    if (f->page[i] != p + 1) {
++        uint64_t at = nv_dma(s, f->inst, f->obj, p << 12, NULL);
++
++        nv_3d_touch(s, at);
++        f->page[i] = p + 1;
++        f->host[i] = nv_host(at);
++        if (!f->host[i]) {
++            nv_note(s, "C channel: surface has no memory at %" PRIx64 "\n", a);
++        }
++    }
++    return f->host[i] ? f->host[i] + (a & 0xfff) : NULL;
++}
++
++/* Where byte x of line y is. What follows it up to the next multiple of 64 is in one piece */
++static uint64_t nv_tiled(uint32_t pitch, uint32_t bh, uint32_t bd, uint32_t z, uint32_t x, uint32_t y)
++{
++    uint32_t lines = 4 * bh, block = y / lines * (pitch / 64) + x / 64;
++
++    return ((uint64_t)block * bh * bd + z * bh + y % lines / 4) * 256 + y % 4 * 64 + x % 64;
++}
++
++static void nv_span(NvacState *s, NvSurf *f, uint32_t x, uint32_t y, uint8_t *b, uint32_t n, bool put)
++{
++    while (n) {
++        uint64_t off = f->flat ? (uint64_t)y * f->pitch + x : nv_tiled(f->pitch, f->bh, f->bd, f->z, x, y);
++        uint32_t k = f->flat ? 4096 - ((f->base + off) & 4095) : 64 - x % 64;
++        uint8_t *p = nv_sptr(s, f, off);
++
++        k = MIN(k, n);
++        if (put) {
++            if (p) {
++                memcpy(p, b, k);
++            }
++        } else if (p) {
++            memcpy(b, p, k);
++        } else {
++            memset(b, 0, k);
++        }
++        b += k, x += k, n -= k;
++    }
++}
++
++/* ---- windows through which the CPU sees tiled memory as plain lines (001900-001960) ----
++ * While one is open, its memory really holds plain lines, so that the CPU can go straight at it; opening and closing converts. */
++static void nv_tile_turn(NvacState *s, NvTile *t, bool flat)
++{
++    uint32_t h = ROUND_UP(t->rows, t->bh) * 4;
++    uint64_t size = (uint64_t)t->pitch * h;
++    uint8_t *v = memory_region_get_ram_ptr(&s->vram), *b;
++
++    if (t->at + size > NV_VRAM) {
++        return;
++    }
++    v += t->at;
++    b = g_malloc(size);
++    memcpy(b, v, size);
++    for (uint32_t y = 0; y < h; y++) {
++        for (uint32_t x = 0; x < t->pitch; x += 64) {
++            uint64_t k = nv_tiled(t->pitch, t->bh, 1, 0, x, y), p = (uint64_t)y * t->pitch + x;
++
++            memcpy(v + (flat ? p : k), b + (flat ? k : p), 64);
++        }
++    }
++    g_free(b);
++}
++
++static void nv_tile_set(NvacState *s, int i)
++{
++    NvTile *t = &s->tile[i], n = { 0 };
++    uint32_t a = s->r[0x1900 / 4 + i], c = s->r[0x1920 / 4 + i], g = s->r[0x1940 / 4 + i], d = s->r[0x1708 / 4];
++    uint64_t inst = (uint64_t)(s->r[0x1704 / 4] & 0xfffffff) << 12, va = (uint64_t)(a & 0xfffff) << 12, at;
++
++    if (a >> 30 & 1) {
++        at = d & 0x80000000 ? nv_dma(s, inst, inst + ((uint64_t)(d & 0xfffffff) << 4), va, NULL) : NV_STOLEN + va;
++        n.pitch = (g >> 16 & 0x7fff) * 64;
++        n.rows = g & 0x7fff;
++        n.bh = 1u << (c >> 26 & 7);
++        n.at = at - NV_STOLEN;
++        n.on = at >= NV_STOLEN && at < NV_STOLEN + NV_VRAM && n.pitch && n.rows;
++        if (c >> 29) {
++            nv_note(s, "C channel: untiling window %d is 3D (%08x): not done\n", i, c);
++        }
++    }
++    if (t->on && n.on && !memcmp(t, &n, sizeof(n))) {
++        return;
++    }
++    if (t->on) {
++        nv_tile_turn(s, t, false);
++    }
++    *t = n;
++    if (t->on) {
++        nv_tile_turn(s, t, true);
++        nv_note(s, "C channel: untiling window %d: video memory %" PRIx64 ", %u bytes x %u lines, blocks of %u\n", i, t->at, t->pitch, t->rows * 4, t->bh);
++    }
++}
++
++static NvTile *nv_tile_at(NvacState *s, uint64_t vram)
++{
++    for (int i = 0; i < 8; i++) {
++        if (s->tile[i].on && s->tile[i].at == vram) {
++            return &s->tile[i];
++        }
++    }
++    return NULL;
++}
++
++static void nv_surf_done(NvacState *s, NvSurf *f)       /* the surface may be plain just now, see above */
++{
++    uint64_t at;
++    NvTile *t;
++    unsigned kind = 0;
++
++    if (s->notes < 4000000) {
++        at = nv_dma(s, f->inst, f->obj, f->base, &kind);
++        nv_note(s, "C   surface %" PRIx64 " at %" PRIx64 " kind %02x %s pitch %u block %u\n", f->base, at, kind, f->flat ? "plain" : "tiled", f->pitch, f->bh);
++    }
++
++    if (!f->flat) {
++        at = nv_dma(s, f->inst, f->obj, f->base, NULL);
++        t = at >= NV_STOLEN && at < NV_STOLEN + NV_VRAM ? nv_tile_at(s, at - NV_STOLEN) : NULL;
++        if (t && t->pitch == f->pitch) {
++            f->flat = true;
++        }
++    }
++}
++
++/* ---- pixels ---- */
++static int nv_bpp(uint32_t fmt)
++{
++    switch (fmt) {
++    case 0xf3: case 0x1c: return 1;
++    case 0xe8: case 0xe9: case 0xf8: case 0xee: case 0xfb: case 0xfc: case 0xf2: case 0xea: case 0xf6: return 2;
++    case 0xca: case 0xce: case 0xcb: case 0xc6: return 8;
++    case 0xc0: case 0xc3: case 0xc1: case 0xc2: return 16;
++    default: return 4;
++    }
++}
++
++static uint32_t nv_unpack(uint32_t fmt, uint32_t v)     /* to A8R8G8B8 */
++{
++    uint32_t r, g, b;
++
++    switch (fmt) {
++    case 0xd5: case 0xd6:
++        return (v & 0xff00ff00) | (v >> 16 & 0xff) | (v & 0xff) << 16;
++    case 0xf9: case 0xfa:
++        return 0xff000000 | (v & 0xff00) | (v >> 16 & 0xff) | (v & 0xff) << 16;
++    case 0xe6: case 0xe7:
++        return v | 0xff000000;
++    case 0xfd:
++        return v & 0xffffff;
++    case 0xdf:
++        return (v >> 30) * 0x55u << 24 | (v >> 22 & 0xff) << 16 | (v >> 12 & 0xff) << 8 | (v >> 2 & 0xff);
++    case 0xd1:
++        return (v >> 30) * 0x55u << 24 | (v >> 2 & 0xff) << 16 | (v >> 12 & 0xff) << 8 | (v >> 22 & 0xff);
++    case 0xe8:
++        r = v >> 11 & 31, g = v >> 5 & 63, b = v & 31;
++        return 0xff000000 | (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
++    case 0xe9: case 0xf8: case 0xfb: case 0xfc:
++        r = v >> 10 & 31, g = v >> 5 & 31, b = v & 31;
++        return (fmt == 0xe9 && !(v & 0x8000) ? 0 : 0xff000000) | (r << 3 | r >> 2) << 16 | (g << 3 | g >> 2) << 8 | (b << 3 | b >> 2);
++    case 0xf3:
++        return 0xff000000 | (v & 0xff) * 0x10101;
++    case 0xee:
++        return 0xff000000 | (v >> 8 & 0xff) * 0x10101;
++    }
++    return v;
++}
++
++static uint32_t nv_pack(uint32_t fmt, uint32_t v)
++{
++    uint32_t a = v >> 24, r = v >> 16 & 0xff, g = v >> 8 & 0xff, b = v & 0xff;
++
++    switch (fmt) {
++    case 0xd5: case 0xd6: return a << 24 | b << 16 | g << 8 | r;
++    case 0xf9: case 0xfa: return b << 16 | g << 8 | r;
++    case 0xdf: return (a >> 6) << 30 | (r << 2 | r >> 6) << 20 | (g << 2 | g >> 6) << 10 | (b << 2 | b >> 6);
++    case 0xd1: return (a >> 6) << 30 | (b << 2 | b >> 6) << 20 | (g << 2 | g >> 6) << 10 | (r << 2 | r >> 6);
++    case 0xe8: return (r >> 3) << 11 | (g >> 2) << 5 | b >> 3;
++    case 0xe9: case 0xf8: case 0xfb: case 0xfc: return (a >> 7) << 15 | (r >> 3) << 10 | (g >> 3) << 5 | b >> 3;
++    case 0xf3: return r;
++    case 0xee: return r << 8 | r;
++    case 0xfe: return v | 0xff000000;
++    }
++    return v;
++}
++
++static uint32_t nv_pget(const uint8_t *p, int bpp)
++{
++    return bpp == 1 ? *p : bpp == 2 ? lduw_le_p(p) : ldl_le_p(p);
++}
++
++static void nv_pput(uint8_t *p, int bpp, uint32_t v)
++{
++    if (bpp == 1) {
++        *p = v;
++    } else if (bpp == 2) {
++        stw_le_p(p, v);
++    } else {
++        stl_le_p(p, v);
++    }
++}
++
++static uint32_t nv_mix(uint32_t a, uint32_t b, const uint32_t *ka, const uint32_t *kb)  /* a * ka + b * kb, each part on its own */
++{
++    uint32_t o = 0;
++
++    for (int i = 0; i < 4; i++) {
++        uint32_t x = (a >> i * 8 & 0xff) * ka[i] + (b >> i * 8 & 0xff) * kb[i];
++
++        o |= MIN((x + 127) / 255, 255) << i * 8;
++    }
++    return o;
++}
++
++typedef struct Nv2d {
++    NvacState *s;
++    uint32_t *m;
++    NvSurf d;
++    int x0, y0, x1, y1;                         /* where drawing is allowed */
++    uint32_t op;
++} Nv2d;
++
++static void nv_2d_surf(NvacState *s, NvChan *c, NvObj *o, NvSurf *f, bool src)
++{
++    uint32_t *m = o->m + (src ? 0x230 : 0x200) / 4, b;
++
++    memset(f, 0, sizeof(*f));
++    f->inst = c->inst;
++    f->obj = nv_handle(s, c, o->m[(src ? 0x188 : 0x184) / 4], NULL);
++    f->fmt = m[0] & 0xff;
++    f->bpp = nv_bpp(f->fmt);
++    f->flat = m[1] & 1;
++    b = m[2];
++    f->bh = 1u << (b >> 4 & 7);
++    f->bd = 1u << (b >> 8 & 7);
++    f->z = m[4] % f->bd;
++    f->base = (uint64_t)(m[8] & 0xff) << 32 | m[9];
++    f->pitch = f->flat ? m[5] : ROUND_UP(m[6] * f->bpp, 64);
++    if (!f->flat && m[4] / f->bd) {
++        f->base += (uint64_t)(m[4] / f->bd) * f->pitch * ROUND_UP(m[7], 4 * f->bh) * f->bd;
++    }
++    nv_surf_done(s, f);
++}
++
++static void nv_2d_begin(NvacState *s, NvChan *c, NvObj *o, Nv2d *d)
++{
++    uint32_t *m = o->m;
++
++    nv_3d_sync(s);
++
++    d->s = s;
++    d->m = m;
++    d->op = m[0x2ac / 4] & 7;
++    nv_2d_surf(s, c, o, &d->d, false);
++    d->x0 = d->y0 = 0;
++    d->x1 = m[0x218 / 4], d->y1 = m[0x21c / 4];
++    if (d->d.flat && (m[0x204 / 4] & 1)) {
++        d->x1 = MIN(d->x1 ? d->x1 : 0x8000, d->d.pitch / d->d.bpp);
++        d->y1 = d->y1 ? d->y1 : 0x8000;
++    }
++    if (m[0x290 / 4] & 1) {
++        d->x0 = MAX(d->x0, (int)m[0x280 / 4]), d->y0 = MAX(d->y0, (int)m[0x284 / 4]);
++        d->x1 = MIN(d->x1, (int)(m[0x280 / 4] + m[0x288 / 4])), d->y1 = MIN(d->y1, (int)(m[0x284 / 4] + m[0x28c / 4]));
++    }
++}
++
++static uint32_t nv_pattern(uint32_t *m, int x, int y)
++{
++    uint32_t sel = m[0x2b4 / 4] & 3, off = m[0x2b0 / 4], bit;
++
++    x = (x + (off & 63)) & 63, y = (y + (off >> 8 & 63)) & 63;
++    bit = sel == 1 ? x : sel == 2 ? y : (y & 7) * 8 + (x & 7);
++    if ((m[0x2ec / 4] & 1) == 0) {
++        bit ^= 7;                               /* most significant bit first */
++    }
++    return m[(m[(bit & 32 ? 0x2fc : 0x2f8) / 4] >> (bit & 31) & 1 ? 0x2f4 : 0x2f0) / 4];
++}
++
++/* Draw n pixels of line y from x on; c: their colors as A8R8G8B8 */
++static void nv_2d_line(Nv2d *d, int x, int y, const uint32_t *c, int n)
++{
++    uint8_t b[4096 * 4];
++    int skip = MAX(0, d->x0 - x), bpp = d->d.bpp;
++
++    x += skip, c += skip, n = MIN(n - skip, d->x1 - x);
++    if (y < d->y0 || y >= d->y1 || n <= 0 || bpp > 4) {
++        return;
++    }
++    while (n > 0) {
++        int k = MIN(n, 4096);
++
++        if (d->op != 3) {
++            nv_span(d->s, &d->d, x * bpp, y, b, k * bpp, false);
++        }
++        for (int i = 0; i < k; i++) {
++            uint32_t v = c[i];
++
++            if (d->op != 3) {
++                uint32_t o = nv_unpack(d->d.fmt, nv_pget(b + i * bpp, bpp)), ka[4], kb[4], be = d->m[0x2a8 / 4];
++
++                switch (d->op) {
++                case 0: case 4: {               /* raster operation */
++                    uint32_t p = nv_unpack((d->m[0x2e8 / 4] & 7) == 2 ? 0xcf : 0xe8, nv_pattern(d->m, x + i, y)), q = 0, rop = d->m[0x2a0 / 4];
++
++                    for (int t = 0; t < 8; t++) {
++                        if (rop >> t & 1) {
++                            q |= (t & 4 ? p : ~p) & (t & 2 ? v : ~v) & (t & 1 ? o : ~o);
++                        }
++                    }
++                    v = q;
++                    break;
++                }
++                case 2: case 6:                 /* mix by alpha */
++                    for (int t = 0; t < 4; t++) {
++                        uint32_t sa = (v >> 24) * (be >> 24) / 255;
++
++                        ka[t] = d->op == 6 ? (be >> 24) : sa;
++                        kb[t] = 255 - sa;
++                    }
++                    v = nv_mix(v, o, ka, kb);
++                    break;
++                case 5:                         /* times beta */
++                    for (int t = 0; t < 4; t++) {
++                        ka[t] = be >> t * 8 & 0xff;
++                        kb[t] = 0;
++                    }
++                    v = nv_mix(v, o, ka, kb);
++                    break;
++                }
++            }
++            nv_pput(b + i * bpp, bpp, nv_pack(d->d.fmt, v));
++        }
++        nv_span(d->s, &d->d, x * bpp, y, b, k * bpp, true);
++        x += k, c += k, n -= k;
++    }
++}
++
++static void nv_2d_rect(Nv2d *d, int x0, int y0, int x1, int y1, uint32_t v)
++{
++    int n;
++    uint32_t *c;
++
++    if (x1 < x0) { int t = x0; x0 = x1, x1 = t; }
++    if (y1 < y0) { int t = y0; y0 = y1, y1 = t; }
++    x0 = MAX(x0, d->x0), y0 = MAX(y0, d->y0), x1 = MIN(x1, d->x1), y1 = MIN(y1, d->y1), n = x1 - x0;
++    if (n <= 0) {
++        return;
++    }
++    c = g_new(uint32_t, n);
++    for (int i = 0; i < n; i++) {
++        c[i] = v;
++    }
++    for (int y = y0; y < y1; y++) {
++        nv_2d_line(d, x0, y, c, n);
++    }
++    g_free(c);
++}
++
++/* A point of a solid shape has arrived */
++static void nv_2d_point(NvacState *s, NvChan *c, NvObj *o, uint32_t m)
++{
++    uint32_t mode = o->m[0x580 / 4] & 7, i = (m - 0x600) / 8, *p = o->m + 0x600 / 4, v;
++    Nv2d d;
++
++    v = nv_unpack(o->m[0x584 / 4] & 0xff, o->m[0x588 / 4]);
++    if (mode == 4 && (i & 1)) {
++        nv_2d_begin(s, c, o, &d);
++        nv_2d_rect(&d, (int)p[i * 2 - 2], (int)p[i * 2 - 1], (int)p[i * 2], (int)p[i * 2 + 1], v);
++    } else if ((mode == 1 && (i & 1)) || (mode == 2 && i)) {
++        int x0 = p[i * 2 - 2], y0 = p[i * 2 - 1], x1 = p[i * 2], y1 = p[i * 2 + 1];
++        int dx = abs(x1 - x0), dy = abs(y1 - y0), n = MAX(dx, dy);
++
++        nv_2d_begin(s, c, o, &d);
++        for (int k = 0; k < n && n < 20000; k++) {
++            nv_2d_line(&d, x0 + (x1 - x0) * k / n, y0 + (y1 - y0) * k / n, &v, 1);
++        }
++    } else if (mode == 0) {
++        nv_2d_begin(s, c, o, &d);
++        nv_2d_line(&d, p[i * 2], p[i * 2 + 1], &v, 1);
++    } else if (mode == 3) {
++        nv_note(s, "C channel: 2D triangles: not done\n");
++    }
++}
++
++static int64_t nv_fix(uint32_t *m, uint32_t frac)       /* 32.32 number, fraction first */
++{
++    return (int64_t)((uint64_t)m[frac / 4 + 1] << 32 | m[frac / 4]);
++}
++
++/* Copy (and stretch) from the source surface */
++static void nv_2d_blit(NvacState *s, NvChan *c, NvObj *o)
++{
++    uint32_t *m = o->m, *line;
++    int x0 = m[0x8b0 / 4], y0 = m[0x8b4 / 4], w = m[0x8b8 / 4], h = m[0x8bc / 4];
++    int64_t dx = nv_fix(m, 0x8c0), dy = nv_fix(m, 0x8c8), sx = nv_fix(m, 0x8d0), sy = nv_fix(m, 0x8d8);
++    uint32_t sw = m[0x248 / 4], sh = m[0x24c / 4];
++    Nv2d d;
++    NvSurf f;
++    bool up, one = dx == 1LL << 32 && dy == 1LL << 32;
++    uint8_t *raw;
++
++    nv_2d_begin(s, c, o, &d);
++    nv_2d_surf(s, c, o, &f, true);
++    if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || !f.pitch) {
++        return;
++    }
++    if (f.flat && (m[0x234 / 4] & 1)) {
++        sw = sw ? sw : f.pitch / f.bpp, sh = sh ? sh : 0x8000;
++    }
++    if (!(m[0x88c / 4] & 1) && !one) {          /* from the middle of a pixel */
++        sx += dx / 2, sy += dy / 2;
++    }
++    up = one && f.obj == d.d.obj && f.base == d.d.base && (int)(sy >> 32) < y0;
++    raw = g_malloc0((size_t)MAX(sw, 1) * f.bpp + 64);
++    line = g_new(uint32_t, w);
++    for (int k = 0; k < h; k++) {
++        int i = up ? h - 1 - k : k, y = y0 + i, v = (sy + dy * i) >> 32, u = sx >> 32;
++
++        if (y < d.y0 || y >= d.y1) {
++            continue;
++        }
++        v = MAX(0, MIN(v, (int)sh - 1));
++        if (one && d.op == 3 && f.bpp == d.d.bpp && (f.fmt == d.d.fmt || f.bpp > 4) && u >= 0 && u + w <= sw) {
++            int a = MAX(0, d.x0 - x0), n = MIN(x0 + w, d.x1) - x0 - a;
++
++            if (n > 0) {
++                nv_span(s, &f, (u + a) * f.bpp, v, raw, n * f.bpp, false);
++                nv_span(s, &d.d, (x0 + a) * f.bpp, y, raw, n * f.bpp, true);
++            }
++            continue;
++        }
++        if (f.bpp > 4) {
++            nv_note(s, "C channel: 2D copy between formats %02x and %02x: not done\n", f.fmt, d.d.fmt);
++            break;
++        }
++        {
++            int64_t last = (sx + dx * (w - 1)) >> 32;
++            int lo = MAX(0, MIN(u, last)), hi = MIN((int64_t)sw - 1, MAX(u, last));
++
++            if (hi >= lo) {
++                nv_span(s, &f, lo * f.bpp, v, raw + lo * f.bpp, (hi - lo + 1) * f.bpp, false);
++            }
++            for (int j = 0; j < w; j++) {
++                int q = (sx + dx * j) >> 32;
++
++                q = MAX(lo, MIN(q, hi));
++                line[j] = nv_unpack(f.fmt, nv_pget(raw + q * f.bpp, f.bpp));
++            }
++        }
++        nv_2d_line(&d, x0, y, line, w);
++    }
++    g_free(raw);
++    g_free(line);
++}
++
++/* Pixels that come with the commands. They are drawn line by line, as soon as a line is complete */
++static void nv_2d_data(NvacState *s, NvChan *c, NvObj *o, uint32_t v)
++{
++    uint32_t *m = o->m, w = m[0x838 / 4], h = m[0x83c / 4], fmt = m[0x804 / 4] & 0xff, idx = m[0x800 / 4] & 1, bits, need;
++
++    if (!w || w > 16384 || o->row >= h) {
++        return;
++    }
++    bits = !idx ? nv_bpp(fmt) * 8 : (m[0x808 / 4] & 3) == 0 ? 1 : (m[0x808 / 4] & 3) == 1 ? 4 : 8;
++    need = ROUND_UP(w * bits, (m[0x810 / 4] & 3) == 2 || !idx ? 32 : (m[0x810 / 4] & 3) == 1 ? 8 : 1) / 32;
++    need = MAX(need, DIV_ROUND_UP(w * bits, 32));
++    if (!o->data) {
++        o->data = g_new0(uint32_t, 16384 + 4);
++    }
++    o->data[o->have++] = cpu_to_le32(v);
++    if (o->have >= need) {
++        int64_t dx = nv_fix(m, 0x840), dy = nv_fix(m, 0x848), x0 = nv_fix(m, 0x850), y0 = nv_fix(m, 0x858);
++        uint8_t *b = (uint8_t *)o->data;
++        int n, y = (y0 + dy * o->row) >> 32, ye = (y0 + dy * (o->row + 1)) >> 32;
++        uint32_t *line;
++        Nv2d d;
++
++        nv_2d_begin(s, c, o, &d);
++        n = MIN((dx * w) >> 32, 16384);
++        line = g_new0(uint32_t, MAX(n, 1));
++        for (int i = 0; i < n; i++) {
++            uint32_t j = MIN(((int64_t)i << 32) / dx, w - 1);
++
++            if (!idx) {
++                line[i] = nv_unpack(fmt, nv_pget(b + j * bits / 8, bits / 8));
++            } else if (bits == 1) {
++                bool on = b[j / 8] >> (m[0x80c / 4] & 0 ? 0 : (m[0x2ec / 4] & 1) ? j % 8 : 7 - j % 8) & 1;
++
++                line[i] = nv_unpack(fmt, m[(on ? 0x818 : 0x814) / 4]);
++                if (!on && (m[0x80c / 4] & 1) == 0) {
++                    line[i] = 0;
++                }
++            }
++        }
++        if (idx && bits != 1) {
++            nv_note(s, "C channel: 2D pixels with a color table: not done\n");
++        } else if (idx && (m[0x80c / 4] & 1) == 0) {            /* see-through zeros */
++            for (int yy = y; yy < ye; yy++) {
++                for (int i = 0; i < n; i++) {
++                    uint32_t j = MIN(((int64_t)i << 32) / dx, w - 1);
++
++                    if (b[j / 8] >> ((m[0x2ec / 4] & 1) ? j % 8 : 7 - j % 8) & 1) {
++                        nv_2d_line(&d, (x0 >> 32) + i, yy, line + i, 1);
++                    }
++                }
++            }
++        } else {
++            for (int yy = y; yy < ye; yy++) {
++                nv_2d_line(&d, x0 >> 32, yy, line, n);
++            }
++        }
++        g_free(line);
++        o->have = 0;
++        o->row++;
++    }
++}
++
++static void nv_2d_method(NvacState *s, NvChan *c, NvObj *o, uint32_t m, uint32_t v)
++{
++    if (m >= 0x600 && m < 0x800) {
++        if (m & 4) {
++            nv_2d_point(s, c, o, m - 4);
++        }
++    } else if (m == 0x85c) {
++        o->row = o->have = 0;
++    } else if (m == 0x860) {
++        nv_2d_data(s, c, o, v);
++    } else if (m == 0x8dc) {
++        nv_2d_blit(s, c, o);
++    }
++}
++
++/* ---- copy engine ---- */
++static void nv_copy(NvacState *s, NvChan *c, NvObj *o)
++{
++    uint32_t *m = o->m, n = m[0x31c / 4], h = m[0x320 / 4], fi = m[0x324 / 4] & 0xff, fo = m[0x324 / 4] >> 8 & 0xff;
++    NvSurf f[2];
++    uint32_t x[2], y[2];
++    uint8_t *b;
++
++    memset(f, 0, sizeof(f));
++    for (int i = 0; i < 2; i++) {
++        uint32_t *l = m + (i ? 0x21c : 0x200) / 4;
++
++        f[i].inst = c->inst;
++        f[i].obj = nv_handle(s, c, m[(i ? 0x188 : 0x184) / 4], NULL);
++        f[i].base = (uint64_t)(m[(i ? 0x23c : 0x238) / 4] & 0xff) << 32 | m[(i ? 0x310 : 0x30c) / 4];
++        f[i].flat = l[0] & 1;
++        f[i].pitch = f[i].flat ? m[(i ? 0x318 : 0x314) / 4] : ROUND_UP(l[2], 64);
++        f[i].bh = 1u << (l[1] >> 4 & 7);
++        f[i].bd = 1u << (l[1] >> 8 & 7);
++        x[i] = f[i].flat ? 0 : l[6] & 0xffff;
++        y[i] = f[i].flat ? 0 : l[6] >> 16;
++        if (!f[i].flat) {
++            f[i].z = l[5] % f[i].bd;
++            f[i].base += (uint64_t)(l[5] / f[i].bd) * f[i].pitch * ROUND_UP(l[3], 4 * f[i].bh) * f[i].bd;
++        }
++        nv_surf_done(s, &f[i]);
++    }
++    if (fi > 1 || fo > 1) {
++        nv_note(s, "C channel: copy with step %u to %u: not done\n", fi, fo);
++    }
++    if (!n || n > 64 * MiB) {
++        return;
++    }
++    nv_3d_sync(s);
++    b = g_malloc(n);
++    for (uint32_t i = 0; i < h; i++) {
++        nv_span(s, &f[0], x[0], y[0] + i, b, n, false);
++        nv_span(s, &f[1], x[1], y[1] + i, b, n, true);
++    }
++    g_free(b);
++}
+diff --git a/hw/display/nv_3d.c.inc b/hw/display/nv_3d.c.inc
+new file mode 100644
+index 0000000000..23cb67e5a5
+--- /dev/null
++++ b/hw/display/nv_3d.c.inc
+@@ -0,0 +1,1327 @@
++/*
++ * GeForce 9400M: the 3D engine (class 8397), drawn with the host's OpenGL 4.1 (macOS: CGL; elsewhere: EGL without a window).
++ *
++ * Every draw is done from the engine's registers at that moment. Vertices are unpacked here, shader programs become GLSL (nv_sh.c),
++ * surfaces become textures. A surface that has been drawn on is put back in guest memory when somebody may look at it: the guest after
++ * a semaphore or report, the 2D and copy engines, the display. Textures hold the bytes of the guest in order, so that a surface
++ * can be drawn on in one format and read in another; where blue comes first, the fragment program swaps.
++ */
++#ifdef __APPLE__
++#define GL_SILENCE_DEPRECATION
++#include <OpenGL/OpenGL.h>
++#include <OpenGL/gl3.h>
++#else
++#include <epoxy/gl.h>
++#include <epoxy/egl.h>
++#endif
++#include "nv_sh.h"
++#include "qemu/error-report.h"
++#include <math.h>
++
++#ifndef GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
++#define GL_COMPRESSED_RGBA_S3TC_DXT1_EXT 0x83f1
++#define GL_COMPRESSED_RGBA_S3TC_DXT3_EXT 0x83f2
++#define GL_COMPRESSED_RGBA_S3TC_DXT5_EXT 0x83f3
++#endif
++
++typedef struct NvFmt {
++    uint32_t in, fmt, type;             /* as glTexImage2D has them; type 0: compressed */
++    int bpp;                            /* bytes of a pixel, or of a block of 4 x 4 */
++} NvFmt;
++
++typedef struct NvImg {
++    uint64_t at;                        /* physical address, the key together with what follows */
++    uint32_t in, w, h, d, levels, target;
++    bool flat;
++    uint32_t pitch, bh;
++    GLuint tex;
++    NvFmt fmt;
++    NvSurf f;
++    uint64_t sum;
++    uint32_t epoch, used;
++    bool dirty, filled;
++    int npage;
++    uint64_t *page;                     /* where its pages are; only for what is drawn on */
++} NvImg;
++
++typedef struct Nv3x {                   /* state of one 3D object besides its registers */
++    uint64_t cb[128];
++    uint32_t cbn[128];
++    uint32_t bind[3][16];               /* constant buffers of the programs: 1694 */
++    uint32_t tic[3][128], tsc[3][16];
++    uint32_t va[16][4];                 /* attributes that are the same for all vertices */
++    uint32_t prim, inst;
++    uint32_t *list, nlist, room;        /* vertex numbers, or vertex data */
++    bool data;
++} Nv3x;
++
++struct Nv3d {
++#ifdef __APPLE__
++    CGLContextObj gl;
++#else
++    EGLDisplay dpy;
++    EGLContext gl;
++#endif
++    GPtrArray *img;
++    GHashTable *prog;                   /* text of both programs -> NvProg */
++    GHashTable *owner;                  /* page -> surface with something new in it */
++    GLuint fbo, rfbo, vao, vbo, ibo, ubo[32], smp[16];
++    uint32_t epoch, draws, skipped;
++    uint8_t *tmp;
++    size_t ntmp;
++};
++
++typedef struct NvProg {
++    GLuint p;
++    GLint va, vb, ar, ts;
++} NvProg;
++
++static bool nv_gl_on(NvacState *s)
++{
++    Nv3d *g = s->g;
++
++    if (g) {
++        if (!g->gl) {
++            return false;
++        }
++#ifdef __APPLE__
++        if (CGLGetCurrentContext() != g->gl) {
++            CGLSetCurrentContext(g->gl);
++        }
++#else
++        if (eglGetCurrentContext() != g->gl) {
++            eglMakeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g->gl);
++        }
++#endif
++        return true;
++    }
++    g = s->g = g_new0(Nv3d, 1);
++    g->img = g_ptr_array_new();
++    g->prog = g_hash_table_new(g_str_hash, g_str_equal);
++    g->owner = g_hash_table_new(g_int64_hash, g_int64_equal);
++    {
++#ifdef __APPLE__
++        CGLPixelFormatAttribute a[] = { kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_GL4_Core, kCGLPFAAccelerated, 0 };
++        CGLPixelFormatObj f = NULL;
++        GLint n = 0;
++
++        if (CGLChoosePixelFormat(a, &f, &n) || !f || CGLCreateContext(f, NULL, &g->gl)) {
++            error_report("nv-mcp79: no OpenGL 4.1 on this host: 3D is not drawn");
++            g->gl = NULL;
++            return false;
++        }
++        CGLDestroyPixelFormat(f);
++        CGLSetCurrentContext(g->gl);
++#else
++        EGLint a[] = { EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 1, EGL_NONE };
++
++        g->dpy = eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
++        eglInitialize(g->dpy, NULL, NULL);
++        eglBindAPI(EGL_OPENGL_API);
++        g->gl = eglCreateContext(g->dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, a);
++        if (!g->gl || !eglMakeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g->gl)) {
++            error_report("nv-mcp79: no OpenGL 4.1 on this host: 3D is not drawn");
++            g->gl = NULL;
++            return false;
++        }
++#endif
++    }
++    nv_note(s, "C 3D: host OpenGL %s, %s\n", glGetString(GL_VERSION), glGetString(GL_RENDERER));
++    glGenFramebuffers(1, &g->fbo);
++    glGenFramebuffers(1, &g->rfbo);
++    glGenVertexArrays(1, &g->vao);
++    glBindVertexArray(g->vao);
++    glGenBuffers(1, &g->vbo);
++    glGenBuffers(1, &g->ibo);
++    glGenBuffers(32, g->ubo);
++    glGenSamplers(16, g->smp);
++    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++    glPixelStorei(GL_PACK_ALIGNMENT, 1);
++    return true;
++}
++
++/* ---- surfaces ---- */
++static uint8_t *nv_tmp(Nv3d *g, size_t n)
++{
++    if (n > g->ntmp) {
++        g->tmp = g_realloc(g->tmp, n);
++        g->ntmp = n;
++    }
++    return g->tmp;
++}
++
++static uint64_t nv_sum(const uint8_t *p, size_t n)
++{
++    uint64_t a = 0x9e3779b97f4a7c15ULL, b = n * 0xc2b2ae3d27d4eb4fULL, v, w;
++
++    for (; n >= 16; n -= 16, p += 16) {
++        memcpy(&v, p, 8);
++        memcpy(&w, p + 8, 8);
++        a = (a ^ v) * 0xff51afd7ed558ccdULL;
++        a ^= a >> 32;
++        b = (b ^ w) * 0xc4ceb9fe1a85ec53ULL;
++        b ^= b >> 29;
++    }
++    for (; n; n--) {
++        a = (a ^ *p++) * 0x100000001b3ULL;
++    }
++    return a ^ (b << 1 | b >> 63);
++}
++
++static void nv_img_back(NvacState *s, NvImg *i)         /* put what was drawn in guest memory */
++{
++    Nv3d *g = s->g;
++    uint32_t line = i->w * i->fmt.bpp;
++    uint8_t *b;
++
++    if (!i->dirty) {
++        return;
++    }
++    i->dirty = false;
++    for (int k = 0; k < i->npage; k++) {
++        if (g_hash_table_lookup(g->owner, &i->page[k]) == i) {
++            g_hash_table_remove(g->owner, &i->page[k]);
++        }
++    }
++    if (!nv_gl_on(s)) {
++        return;
++    }
++    b = g_malloc((size_t)line * i->h);      /* not nv_tmp: this can happen while that is being filled */
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, g->rfbo);
++    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, i->tex, 0);
++    glReadBuffer(GL_COLOR_ATTACHMENT0);
++    glReadPixels(0, 0, i->w, i->h, i->fmt.fmt, i->fmt.type, b);
++    if (getenv("MACEFI_NVPICS") && i->fmt.bpp == 4) {       /* every finished surface as a picture */
++        static int num;
++        char *name = g_strdup_printf("%s/%04d-%" PRIx64 ".ppm", getenv("MACEFI_NVPICS"), num++ % 10000, i->at & 0xffffffff);
++        FILE *o = fopen(name, "wb");
++
++        if (o) {
++            fprintf(o, "P6 %u %u 255\n", i->w, i->h);
++            for (size_t k = 0; k < (size_t)i->w * i->h; k++) {
++                fwrite((uint8_t[3]){ b[k * 4 + 2], b[k * 4 + 1], b[k * 4] }, 3, 1, o);
++            }
++            fclose(o);
++        }
++        g_free(name);
++    }
++    i->f.flat = i->flat;
++    nv_surf_done(s, &i->f);
++    memset(i->f.page, 0, sizeof(i->f.page));
++    for (uint32_t y = 0; y < i->h; y++) {
++        nv_span(s, &i->f, 0, y, b + (size_t)y * line, line, true);
++    }
++    i->sum = nv_sum(b, (size_t)line * i->h);
++    i->epoch = g->epoch;
++    g_free(b);
++}
++
++static void nv_3d_sync(NvacState *s)            /* somebody may look */
++{
++    if (s->g && g_hash_table_size(s->g->owner)) {
++        for (int i = 0; i < s->g->img->len; i++) {
++            nv_img_back(s, g_ptr_array_index(s->g->img, i));
++        }
++    }
++    if (s->g) {
++        s->g->epoch++;
++    }
++}
++
++static void nv_3d_touch(NvacState *s, uint64_t page)    /* this page of memory is about to be used by something else */
++{
++    NvImg *i = s->g ? g_hash_table_lookup(s->g->owner, &page) : NULL;
++
++    if (i && i->dirty) {
++        nv_img_back(s, i);
++    }
++}
++
++static uint32_t nv_img_lines(uint32_t h, const NvFmt *f)
++{
++    return f->type ? h : (h + 3) / 4;
++}
++
++static uint32_t nv_img_bytes(uint32_t w, const NvFmt *f)
++{
++    return (f->type ? w : (w + 3) / 4) * f->bpp;
++}
++
++/* Load the surface, if it is not what it was. bytes of every level and layer one after the other */
++static void nv_img_load(NvacState *s, NvImg *i)
++{
++    Nv3d *g = s->g;
++    size_t n = 0, o = 0;
++    uint64_t sum, base = i->f.base;
++    uint8_t *b;
++    NvSurf f = i->f;
++    uint32_t layers = i->target == GL_TEXTURE_CUBE_MAP ? 6 : i->target == GL_TEXTURE_2D_ARRAY ? i->d : 1;
++
++    for (uint32_t l = 0; l < i->levels; l++) {
++        uint32_t w = MAX(1, i->w >> l), h = MAX(1, i->h >> l), d = i->target == GL_TEXTURE_3D ? MAX(1, i->d >> l) : layers;
++
++        n += (size_t)nv_img_bytes(w, &i->fmt) * nv_img_lines(h, &i->fmt) * d;
++    }
++    b = nv_tmp(g, n);
++    memset(f.page, 0, sizeof(f.page));
++    f.flat = i->flat;
++    nv_surf_done(s, &f);
++    for (uint32_t a = 0; a < layers; a++) {
++        uint64_t at = base;
++        uint32_t bh = i->bh, bd = f.bd;
++
++        for (uint32_t l = 0; l < i->levels; l++) {
++            uint32_t w = MAX(1, i->w >> l), h = MAX(1, i->h >> l), d = i->target == GL_TEXTURE_3D ? MAX(1, i->d >> l) : 1;
++            uint32_t line = nv_img_bytes(w, &i->fmt), rows = nv_img_lines(h, &i->fmt);
++
++            if (!f.flat) {
++                f.pitch = ROUND_UP(line, 64);
++                while (l && bh > 1 && rows <= 2 * bh) {
++                    bh /= 2;
++                }
++                while (l && bd > 1 && d <= bd / 2) {
++                    bd /= 2;
++                }
++            }
++            f.bh = bh, f.bd = bd;
++            /* where the pieces go: all layers of level 0, all of level 1 ... */
++            o = 0;
++            for (uint32_t k = 0; k < l; k++) {
++                o += (size_t)nv_img_bytes(MAX(1, i->w >> k), &i->fmt) * nv_img_lines(MAX(1, i->h >> k), &i->fmt) *
++                     (i->target == GL_TEXTURE_3D ? MAX(1, i->d >> k) : layers);
++            }
++            o += (size_t)line * rows * a;
++            for (uint32_t z = 0; z < d; z++) {
++                f.z = z % bd;
++                f.base = at + (uint64_t)(z / bd) * f.pitch * ROUND_UP(rows, 4 * bh) * bd;
++                memset(f.page, 0, sizeof(f.page));
++                for (uint32_t y = 0; y < rows; y++) {
++                    nv_span(s, &f, 0, y, b + o, line, false);
++                    o += line;
++                }
++            }
++            at += (uint64_t)f.pitch * (f.flat ? rows : ROUND_UP(rows, 4 * bh)) * ROUND_UP(d, bd);
++        }
++        base += i->f.z;                 /* size of a layer, kept there */
++    }
++    i->epoch = g->epoch;
++    sum = nv_sum(b, n);
++    if (i->filled && sum == i->sum) {
++        return;
++    }
++    i->sum = sum;
++    i->filled = true;
++    glBindTexture(i->target, i->tex);
++    o = 0;
++    for (uint32_t l = 0; l < i->levels; l++) {
++        uint32_t w = MAX(1, i->w >> l), h = MAX(1, i->h >> l), d = i->target == GL_TEXTURE_3D ? MAX(1, i->d >> l) : layers;
++        size_t one = (size_t)nv_img_bytes(w, &i->fmt) * nv_img_lines(h, &i->fmt);
++
++        if (i->target == GL_TEXTURE_2D || i->target == GL_TEXTURE_CUBE_MAP) {
++            for (uint32_t a = 0; a < layers; a++, o += one) {
++                uint32_t t = layers == 1 ? GL_TEXTURE_2D : GL_TEXTURE_CUBE_MAP_POSITIVE_X + a;
++
++                if (i->fmt.type) {
++                    glTexImage2D(t, l, i->fmt.in, w, h, 0, i->fmt.fmt, i->fmt.type, b + o);
++                } else {
++                    glCompressedTexImage2D(t, l, i->fmt.in, w, h, 0, one, b + o);
++                }
++            }
++        } else {
++            if (i->fmt.type) {
++                glTexImage3D(i->target, l, i->fmt.in, w, h, d, 0, i->fmt.fmt, i->fmt.type, b + o);
++            } else {
++                glCompressedTexImage3D(i->target, l, i->fmt.in, w, h, d, 0, one * d, b + o);
++            }
++            o += one * d;
++        }
++    }
++    glTexParameteri(i->target, GL_TEXTURE_MAX_LEVEL, i->levels - 1);
++}
++
++/* The texture for a surface. draw: it will be drawn on. layer: bytes from a layer to the next */
++static NvImg *nv_img(NvacState *s, NvSurf *f, const NvFmt *fmt, uint32_t target, uint32_t w, uint32_t h, uint32_t d, uint32_t levels,
++                     uint32_t layer, bool draw)
++{
++    Nv3d *g = s->g;
++    uint64_t at = nv_dma(s, f->inst, f->obj, f->base, NULL), size;
++    NvImg *i = NULL;
++    bool depth = fmt->fmt == GL_DEPTH_STENCIL || fmt->fmt == GL_DEPTH_COMPONENT;
++
++    if (at == ~0ULL || !w || !h || w > 16384 || h > 16384) {
++        return NULL;
++    }
++    for (int k = 0; k < g->img->len; k++) {
++        NvImg *q = g_ptr_array_index(g->img, k);
++
++        if (q->at == at && q->in == fmt->in && q->w == w && q->h == h && q->d == d && q->target == target && q->levels >= levels && q->flat == f->flat &&
++            (q->flat ? q->pitch == f->pitch : q->bh == f->bh)) {
++            i = q;
++            break;
++        }
++    }
++    if (!i) {
++        if (g->img->len > 600) {                /* forget the one that was not used for longest */
++            int old = 0;
++
++            for (int k = 1; k < g->img->len; k++) {
++                if (((NvImg *)g_ptr_array_index(g->img, k))->used < ((NvImg *)g_ptr_array_index(g->img, old))->used) {
++                    old = k;
++                }
++            }
++            i = g_ptr_array_index(g->img, old);
++            nv_img_back(s, i);
++            glDeleteTextures(1, &i->tex);
++            g_free(i->page);
++            g_free(i);
++            g_ptr_array_remove_index_fast(g->img, old);
++        }
++        i = g_new0(NvImg, 1);
++        i->at = at, i->in = fmt->in, i->w = w, i->h = h, i->d = d, i->levels = levels, i->target = target, i->flat = f->flat;
++        i->pitch = f->pitch, i->bh = f->bh, i->fmt = *fmt;
++        glGenTextures(1, &i->tex);
++        glBindTexture(target, i->tex);
++        glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, levels - 1);
++        if (depth) {
++            glTexImage2D(target, 0, fmt->in, w, h, 0, fmt->fmt, fmt->type, NULL);
++        }
++        i->epoch = g->epoch - 1;
++        g_ptr_array_add(g->img, i);
++    }
++    i->f = *f;
++    i->f.z = layer;
++    i->used = g->draws;
++    if (depth) {
++        return i;
++    }
++    if (!i->dirty && (i->epoch != g->epoch || !i->filled)) {
++        nv_img_load(s, i);
++    }
++    if (draw && !i->dirty) {
++        i->f.z = 0;
++        size = (uint64_t)f->pitch * (f->flat ? h : ROUND_UP(h, 4 * f->bh));
++        i->npage = ((f->base & 0xfff) + size + 0xfff) >> 12;
++        i->page = g_renew(uint64_t, i->page, i->npage);
++        for (int k = 0; k < i->npage; k++) {
++            uint64_t p = nv_dma(s, f->inst, f->obj, (f->base & ~0xfffULL) + ((uint64_t)k << 12), NULL);
++
++            nv_3d_touch(s, p);
++            i->page[k] = p;
++            g_hash_table_insert(g->owner, &i->page[k], i);
++        }
++        i->dirty = true;
++    }
++    i->f.z = draw ? 0 : layer;
++    return i;
++}
++
++/* ---- formats ---- */
++static bool nv_fmt_rt(uint32_t f, NvFmt *o, bool *swap, bool *srgb)
++{
++    *swap = f == 0xcf || f == 0xd0 || f == 0xe6 || f == 0xe7 || f == 0xdf || f == 0xe8 || f == 0xe9 || f == 0xf8 || f == 0xfd || f == 0xfe || f == 0xfb || f == 0xfc;
++    *srgb = f == 0xd0 || f == 0xd6 || f == 0xe7 || f == 0xfa;
++    switch (f) {
++    case 0xcf: case 0xd0: case 0xd5: case 0xd6: case 0xe6: case 0xe7: case 0xf9: case 0xfa: case 0xfd: case 0xfe:
++        *o = (NvFmt){ GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4 };
++        return true;
++    case 0xd7: *o = (NvFmt){ GL_RGBA8_SNORM, GL_RGBA, GL_BYTE, 4 }; return true;
++    case 0xd1: case 0xdf: *o = (NvFmt){ GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, 4 }; return true;
++    case 0xe8: *o = (NvFmt){ GL_RGB565, GL_RGB, GL_UNSIGNED_SHORT_5_6_5_REV, 2 }; return true;
++    case 0xe9: case 0xf8: case 0xfb: case 0xfc: *o = (NvFmt){ GL_RGB5_A1, GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, 2 }; return true;
++    case 0xc0: case 0xc3: *o = (NvFmt){ GL_RGBA32F, GL_RGBA, GL_FLOAT, 16 }; return true;
++    case 0xca: case 0xce: *o = (NvFmt){ GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, 8 }; return true;
++    case 0xc6: *o = (NvFmt){ GL_RGBA16, GL_RGBA, GL_UNSIGNED_SHORT, 8 }; return true;
++    case 0xcb: *o = (NvFmt){ GL_RG32F, GL_RG, GL_FLOAT, 8 }; return true;
++    case 0xda: *o = (NvFmt){ GL_RG16, GL_RG, GL_UNSIGNED_SHORT, 4 }; return true;
++    case 0xde: *o = (NvFmt){ GL_RG16F, GL_RG, GL_HALF_FLOAT, 4 }; return true;
++    case 0xe0: *o = (NvFmt){ GL_R11F_G11F_B10F, GL_RGB, GL_UNSIGNED_INT_10F_11F_11F_REV, 4 }; return true;
++    case 0xe5: *o = (NvFmt){ GL_R32F, GL_RED, GL_FLOAT, 4 }; return true;
++    case 0xea: *o = (NvFmt){ GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 2 }; return true;
++    case 0xee: *o = (NvFmt){ GL_R16, GL_RED, GL_UNSIGNED_SHORT, 2 }; return true;
++    case 0xf2: *o = (NvFmt){ GL_R16F, GL_RED, GL_HALF_FLOAT, 2 }; return true;
++    case 0xf3: case 0xf7: *o = (NvFmt){ GL_R8, GL_RED, GL_UNSIGNED_BYTE, 1 }; return true;
++    }
++    return false;
++}
++
++static bool nv_fmt_tic(uint32_t t0, NvFmt *o)
++{
++    int ty = t0 >> 6 & 7;                       /* of the first component: 1 snorm, 2 unorm, 3 sint, 4 uint, 7 float */
++
++    switch (t0 & 0x3f) {
++    case 0x01: *o = (NvFmt){ GL_RGBA32F, GL_RGBA, GL_FLOAT, 16 }; return ty == 7;
++    case 0x03:
++        *o = ty == 7 ? (NvFmt){ GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, 8 } : ty == 1 ? (NvFmt){ GL_RGBA16_SNORM, GL_RGBA, GL_SHORT, 8 } :
++             (NvFmt){ GL_RGBA16, GL_RGBA, GL_UNSIGNED_SHORT, 8 };
++        return ty != 3 && ty != 4;
++    case 0x04: *o = (NvFmt){ GL_RG32F, GL_RG, GL_FLOAT, 8 }; return ty == 7;
++    case 0x07: case 0x08:
++        *o = ty == 1 ? (NvFmt){ GL_RGBA8_SNORM, GL_RGBA, GL_BYTE, 4 } : (NvFmt){ GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4 };
++        return ty != 3 && ty != 4;
++    case 0x09: *o = (NvFmt){ GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, 4 }; return true;
++    case 0x0c:
++        *o = ty == 7 ? (NvFmt){ GL_RG16F, GL_RG, GL_HALF_FLOAT, 4 } : (NvFmt){ GL_RG16, GL_RG, GL_UNSIGNED_SHORT, 4 };
++        return true;
++    case 0x0f: *o = (NvFmt){ GL_R32F, GL_RED, GL_FLOAT, 4 }; return ty == 7;
++    case 0x12: *o = (NvFmt){ GL_RGBA4, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4_REV, 2 }; return true;
++    case 0x13: *o = (NvFmt){ GL_RGB5_A1, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, 2 }; return true;
++    case 0x14: *o = (NvFmt){ GL_RGB5_A1, GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, 2 }; return true;
++    case 0x15: *o = (NvFmt){ GL_RGB565, GL_RGB, GL_UNSIGNED_SHORT_5_6_5_REV, 2 }; return true;
++    case 0x18: *o = (NvFmt){ GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 2 }; return true;
++    case 0x1b: *o = ty == 7 ? (NvFmt){ GL_R16F, GL_RED, GL_HALF_FLOAT, 2 } : (NvFmt){ GL_R16, GL_RED, GL_UNSIGNED_SHORT, 2 }; return true;
++    case 0x1d: *o = (NvFmt){ GL_R8, GL_RED, GL_UNSIGNED_BYTE, 1 }; return true;
++    case 0x21: *o = (NvFmt){ GL_R11F_G11F_B10F, GL_RGB, GL_UNSIGNED_INT_10F_11F_11F_REV, 4 }; return true;
++    case 0x24: *o = (NvFmt){ GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, 0, 0, 8 }; return true;
++    case 0x25: *o = (NvFmt){ GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, 0, 0, 16 }; return true;
++    case 0x26: *o = (NvFmt){ GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, 0, 0, 16 }; return true;
++    case 0x27: *o = (NvFmt){ GL_COMPRESSED_RED_RGTC1, 0, 0, 8 }; return true;
++    case 0x28: *o = (NvFmt){ GL_COMPRESSED_RG_RGTC2, 0, 0, 16 }; return true;
++    }
++    return false;
++}
++
++/* ---- state ---- */
++static Nv3x *nv_3x(NvObj *o)
++{
++    if (!o->x) {
++        Nv3x *x = o->x = g_new0(Nv3x, 1);
++
++        for (int i = 0; i < 16; i++) {
++            x->va[i][3] = 0x3f800000;
++        }
++    }
++    return o->x;
++}
++
++static float nv_f(uint32_t v)
++{
++    return (union { uint32_t i; float f; }){ .i = v }.f;
++}
++
++static uint32_t nv_u(float v)
++{
++    return (union { float f; uint32_t i; }){ .f = v }.i;
++}
++
++static float nv_half(uint32_t h)
++{
++    int e = h >> 10 & 31, m = h & 0x3ff;
++    float v = e == 31 ? (m ? NAN : INFINITY) : e ? ldexpf(1024 + m, e - 25) : ldexpf(m, -24);
++
++    return h & 0x8000 ? -v : v;
++}
++
++static void nv_attr_unpack(const uint8_t *p, uint32_t a, uint32_t *v)   /* a: as VERTEX_ARRAY_ATTRIB has it */
++{
++    uint32_t f = a >> 19 & 0x3f, t = a >> 25 & 0x3f;
++    int n, b;
++    static const struct { uint8_t f, n, b; } k[] = {
++        { 1, 4, 32 }, { 2, 3, 32 }, { 3, 4, 16 }, { 4, 2, 32 }, { 5, 3, 16 }, { 0xa, 4, 8 }, { 0xf, 2, 16 }, { 0x12, 1, 32 }, { 0x13, 3, 8 },
++        { 0x18, 2, 8 }, { 0x1b, 1, 16 }, { 0x1d, 1, 8 }, { 0x30, 4, 10 },
++    };
++
++    v[0] = v[1] = v[2] = 0;
++    v[3] = t == 0x24 || t == 0x1b ? 1 : 0x3f800000;
++    n = b = 0;
++    for (int i = 0; i < ARRAY_SIZE(k); i++) {
++        if (k[i].f == f) {
++            n = k[i].n, b = k[i].b;
++        }
++    }
++    for (int i = 0; i < n; i++) {
++        uint32_t w = b == 32 ? ldl_le_p(p + i * 4) : b == 16 ? lduw_le_p(p + i * 2) : b == 8 ? p[i] : ldl_le_p(p) >> i * 10 & (i == 3 ? 3 : 0x3ff);
++        int bits = b == 10 && i == 3 ? 2 : b;
++        int32_t g = bits == 32 ? (int32_t)w : (int32_t)(w << (32 - bits)) >> (32 - bits);
++
++        switch (t) {
++        case 0x3f: v[i] = b == 16 ? nv_u(nv_half(w)) : w; break;
++        case 0x12: v[i] = nv_u((float)((double)w / (bits == 32 ? 4294967295.0 : (1u << bits) - 1))); break;
++        case 0x09: v[i] = nv_u(MAX(-1.0f, (float)((double)g / (bits == 32 ? 2147483647.0 : (1u << (bits - 1)) - 1)))); break;
++        case 0x2d: v[i] = nv_u(w); break;
++        case 0x36: v[i] = nv_u(g); break;
++        case 0x1b: v[i] = g; break;
++        default: v[i] = w;
++        }
++    }
++    if (a >> 31) {
++        uint32_t w = v[0];
++
++        v[0] = v[2], v[2] = w;
++    }
++}
++
++static int nv_attr_size(uint32_t a)
++{
++    switch (a >> 19 & 0x3f) {
++    case 1: return 16;
++    case 2: return 12;
++    case 3: case 4: return 8;
++    case 5: return 6;
++    case 0xa: case 0xf: case 0x12: case 0x30: case 0x31: return 4;
++    case 0x13: return 3;
++    case 0x18: case 0x1b: return 2;
++    case 0x1d: return 1;
++    }
++    return 0;
++}
++
++typedef struct NvCode {
++    NvacState *s;
++    NvSurf f;
++} NvCode;
++
++static uint32_t nv_code_get(void *o, uint32_t a)
++{
++    NvCode *c = o;
++    uint8_t *p = nv_sptr(c->s, &c->f, a);
++
++    return p ? ldl_le_p(p) : 0;
++}
++
++static GLuint nv_shader(NvacState *s, uint32_t type, const char *t)
++{
++    GLuint h = glCreateShader(type);
++    GLint ok;
++    char e[1000];
++
++    glShaderSource(h, 1, &t, NULL);
++    glCompileShader(h);
++    glGetShaderiv(h, GL_COMPILE_STATUS, &ok);
++    if (!ok) {
++        glGetShaderInfoLog(h, sizeof(e), NULL, e);
++        nv_note(s, "C 3D: the host does not take this shader: %s\n%s\n", e, t);
++    }
++    return h;
++}
++
++static NvProg *nv_prog(NvacState *s, char *v, char *f, NvShOut *vo, NvShOut *fo)
++{
++    char *key = g_strconcat(v, f, NULL);
++    NvProg *p = g_hash_table_lookup(s->g->prog, key);
++
++    if (!p) {
++        GLint ok;
++        GLuint a = nv_shader(s, GL_VERTEX_SHADER, v), b = nv_shader(s, GL_FRAGMENT_SHADER, f);
++
++        p = g_new0(NvProg, 1);
++        p->p = glCreateProgram();
++        glAttachShader(p->p, a);
++        glAttachShader(p->p, b);
++        glLinkProgram(p->p);
++        glGetProgramiv(p->p, GL_LINK_STATUS, &ok);
++        glDeleteShader(a);
++        glDeleteShader(b);
++        if (vo->bad || fo->bad) {
++            nv_note(s, "C 3D: shader instructions not done: %d %s, %d %s\n", vo->bad, vo->why, fo->bad, fo->why);
++        }
++        if (!ok) {
++            char e[1000] = "";
++
++            glGetProgramInfoLog(p->p, sizeof(e), NULL, e);
++            nv_note(s, "C 3D: program does not link: %s\n", e);
++            glDeleteProgram(p->p);
++            p->p = 0;
++        } else {
++            glUseProgram(p->p);
++            p->va = glGetUniformLocation(p->p, "va");
++            p->vb = glGetUniformLocation(p->p, "vb");
++            p->ar = glGetUniformLocation(p->p, "ar");
++            p->ts = glGetUniformLocation(p->p, "ts");
++            for (int i = 0; i < 16; i++) {
++                char n[8];
++                GLint u;
++
++                snprintf(n, sizeof(n), "s%d", i);
++                u = glGetUniformLocation(p->p, n);
++                if (u >= 0) {
++                    glUniform1i(u, i);
++                }
++            }
++        }
++        g_hash_table_insert(s->g->prog, key, p);
++    } else {
++        g_free(key);
++    }
++    return p->p ? p : NULL;
++}
++
++/* Constant buffers of a program: bound from place `first` on. The vertex and the fragment program have blocks of the same name if they use
++ * the same number; the translation has those in two name spaces (see nv_3d_draw) */
++static void nv_cbufs(NvacState *s, NvChan *c, NvObj *o, int prog, NvShOut *so, GLuint p, int first, const char *pre)
++{
++    Nv3x *x = o->x;
++
++    for (int i = 0; i < 16; i++) {
++        uint32_t b = x->bind[prog][i], n, have;
++        NvSurf f = { .inst = c->inst, .obj = nv_handle(s, c, o->m[0x198 / 4], NULL), .flat = true };
++        uint8_t *t;
++        char name[8];
++        GLuint at;
++
++        if (!(so->cb >> i & 1)) {
++            continue;
++        }
++        n = so->cbn[i] == ~0u ? 65536 : so->cbn[i];
++        t = nv_tmp(s->g, n);
++        memset(t, 0, n);
++        if (b & 1) {
++            f.base = x->cb[b >> 12 & 127];
++            have = x->cbn[b >> 12 & 127] ? x->cbn[b >> 12 & 127] : 65536;
++            nv_span(s, &f, 0, 0, t, MIN(n, have), false);
++        }
++        glBindBuffer(GL_UNIFORM_BUFFER, s->g->ubo[first + i]);
++        glBufferData(GL_UNIFORM_BUFFER, n, t, GL_STREAM_DRAW);
++        snprintf(name, sizeof(name), "%sB%d", pre, i);
++        at = glGetUniformBlockIndex(p, name);
++        if (at != GL_INVALID_INDEX) {
++            glUniformBlockBinding(p, at, first + i);
++            glBindBufferBase(GL_UNIFORM_BUFFER, first + i, s->g->ubo[first + i]);
++        }
++    }
++}
++
++static void nv_tic(NvacState *s, NvChan *c, NvObj *o, int n, uint32_t *t)
++{
++    NvSurf f = { .inst = c->inst, .obj = nv_handle(s, c, o->m[0x1a0 / 4], NULL), .flat = true };
++
++    f.base = ((uint64_t)(o->m[0x1574 / 4] & 0xff) << 32 | o->m[0x1578 / 4]) + (uint64_t)n * 32;
++    nv_span(s, &f, 0, 0, (uint8_t *)t, 32, false);
++    for (int i = 0; i < 8; i++) {
++        t[i] = le32_to_cpu(t[i]);
++    }
++}
++
++static void nv_tsc(NvacState *s, NvChan *c, NvObj *o, int n, uint32_t *t)
++{
++    NvSurf f = { .inst = c->inst, .obj = nv_handle(s, c, o->m[0x19c / 4], NULL), .flat = true };
++
++    f.base = ((uint64_t)(o->m[0x155c / 4] & 0xff) << 32 | o->m[0x1560 / 4]) + (uint64_t)n * 32;
++    nv_span(s, &f, 0, 0, (uint8_t *)t, 32, false);
++    for (int i = 0; i < 8; i++) {
++        t[i] = le32_to_cpu(t[i]);
++    }
++}
++
++static int nv_tic_kind(uint32_t *t)
++{
++    static const uint8_t k[16] = { NV_T_2D, NV_T_2D, NV_T_3D, NV_T_CUBE, NV_T_2DA, NV_T_2DA, NV_T_2D, NV_T_2D, NV_T_2DA };
++
++    return k[t[2] >> 14 & 15];
++}
++
++static bool nv_bind_tex(NvacState *s, NvChan *c, NvObj *o, int unit, uint32_t ticn, uint32_t tscn, float *scale)
++{
++    static const uint32_t wrap[8] = { GL_REPEAT, GL_MIRRORED_REPEAT, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_BORDER, GL_CLAMP_TO_EDGE, GL_MIRRORED_REPEAT, GL_MIRRORED_REPEAT, GL_MIRRORED_REPEAT };
++    static const uint32_t tgt[] = { GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_2D_ARRAY, GL_TEXTURE_2D };
++    uint32_t t[8], m[8], w, h, d, levels, type, target, mip, min, layer = 0;
++    NvFmt fmt;
++    NvSurf f = { .inst = c->inst, .obj = nv_handle(s, c, o->m[0x1a4 / 4], NULL) };
++    NvImg *i;
++    GLuint p = s->g->smp[unit];
++
++    scale[0] = scale[1] = scale[2] = scale[3] = 1;
++    nv_tic(s, c, o, ticn, t);
++    nv_tsc(s, c, o, tscn, m);
++    type = t[2] >> 14 & 15;
++    target = tgt[nv_tic_kind(t)];
++    w = t[4] & 0x3fffffff, h = t[5] & 0xffff, d = t[5] >> 16 & 0xfff, levels = (t[5] >> 28) + 1;
++    if (type == 0 || type == 4 || type == 6) {
++        h = 1;
++    }
++    if (type == 7 || type == 6) {
++        levels = 1;
++    }
++    if (target == GL_TEXTURE_2D || target == GL_TEXTURE_CUBE_MAP) {
++        d = 1;
++    }
++    f.base = t[1] | (uint64_t)(t[2] & 0xff) << 32;
++    f.flat = t[2] >> 18 & 1;
++    f.bh = f.flat ? 1 : 1u << (t[2] >> 22 & 7);
++    f.bd = f.flat ? 1 : 1u << (t[2] >> 25 & 7);
++    if (!nv_fmt_tic(t[0], &fmt)) {
++        nv_note(s, "C 3D: texture format %08x %08x %08x: not done\n", t[0], t[2], t[4]);
++        return false;
++    }
++    if (t[2] >> 10 & 1) {
++        nv_note(s, "C 3D: sRGB texture: read as plain\n");
++    }
++    f.bpp = fmt.bpp;
++    f.pitch = f.flat ? t[3] & 0xfffff : ROUND_UP(nv_img_bytes(w, &fmt), 64);
++    if (target == GL_TEXTURE_CUBE_MAP || target == GL_TEXTURE_2D_ARRAY) {      /* size of a layer with all its levels */
++        uint32_t bh = f.bh;
++
++        for (uint32_t l = 0; l < levels; l++) {
++            uint32_t rows = nv_img_lines(MAX(1, h >> l), &fmt);
++
++            while (l && bh > 1 && rows <= 2 * bh) {
++                bh /= 2;
++            }
++            layer += ROUND_UP(nv_img_bytes(MAX(1, w >> l), &fmt), 64) * ROUND_UP(rows, 4 * bh);
++        }
++        layer = ROUND_UP(layer, 256 * f.bh);
++    }
++    i = nv_img(s, &f, &fmt, target, w, h, d, levels, layer, false);
++    if (!i) {
++        nv_note(s, "C 3D: texture without memory: %08x %08x %08x %08x %08x %08x\n", t[0], t[1], t[2], t[3], t[4], t[5]);
++        return false;
++    }
++    glActiveTexture(GL_TEXTURE0 + unit);
++    glBindTexture(target, i->tex);
++    for (int k = 0; k < 4; k++) {
++        static const uint32_t src[8] = { GL_ZERO, GL_ZERO, GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA, GL_ONE, GL_ONE };
++
++        glTexParameteri(target, GL_TEXTURE_SWIZZLE_R + k, src[t[0] >> (18 + 3 * k) & 7]);
++    }
++    if (!(t[2] >> 31)) {
++        scale[0] = 1.0f / w, scale[1] = 1.0f / h;
++    }
++    mip = m[1] >> 6 & 3;
++    min = (m[1] >> 4 & 3) == 2;
++    if (mip <= 1 || levels == 1) {
++        glSamplerParameteri(p, GL_TEXTURE_MIN_FILTER, min ? GL_LINEAR : GL_NEAREST);
++    } else {
++        glSamplerParameteri(p, GL_TEXTURE_MIN_FILTER, mip == 3 ? (min ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR) :
++                                                                 (min ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST));
++    }
++    glSamplerParameteri(p, GL_TEXTURE_MAG_FILTER, (m[1] & 3) == 2 ? GL_LINEAR : GL_NEAREST);
++    glSamplerParameteri(p, GL_TEXTURE_WRAP_S, wrap[m[0] & 7]);
++    glSamplerParameteri(p, GL_TEXTURE_WRAP_T, wrap[m[0] >> 3 & 7]);
++    glSamplerParameteri(p, GL_TEXTURE_WRAP_R, wrap[m[0] >> 6 & 7]);
++    glSamplerParameterf(p, GL_TEXTURE_LOD_BIAS, (float)((int32_t)(m[1] << 7) >> 19) / 256);
++    glSamplerParameterf(p, GL_TEXTURE_MIN_LOD, (float)(m[2] & 0xfff) / 256);
++    glSamplerParameterf(p, GL_TEXTURE_MAX_LOD, (float)(m[2] >> 12 & 0xfff) / 256);
++    glSamplerParameterfv(p, GL_TEXTURE_BORDER_COLOR, (float[4]){ nv_f(m[4]), nv_f(m[5]), nv_f(m[6]), nv_f(m[7]) });
++    glBindSampler(unit, p);
++    return true;
++}
++
++/* The render targets. Returns how many; *w, *h: the size that they share */
++static int nv_targets(NvacState *s, NvChan *c, NvObj *o, uint8_t *swap, bool *srgb, int *w, int *h)
++{
++    uint32_t *m = o->m, ctl = m[0x121c / 4];
++    int n = ctl & 15, got = 0;
++    GLenum list[8];
++
++    *w = *h = 16384;
++    *srgb = false;
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s->g->fbo);
++    for (int i = 0; i < 8; i++) {
++        int r = ctl >> (4 + 3 * i) & 7;
++        uint32_t *t = m + (0x200 + r * 0x20) / 4, wr = m[(0x1240 + r * 8) / 4], hr = m[(0x1244 + r * 8) / 4];
++        NvSurf f = { .inst = c->inst };
++        NvFmt fmt;
++        NvImg *g = NULL;
++        bool sw = false, sr = false;
++
++        list[i] = GL_NONE;
++        if (i < n && t[2]) {
++            if (!nv_fmt_rt(t[2], &fmt, &sw, &sr)) {
++                nv_note(s, "C 3D: target format %02x: not done\n", t[2]);
++            } else {
++                f.obj = nv_handle(s, c, m[0x1c0 / 4 + r], NULL);
++                f.base = (uint64_t)(t[0] & 0xff) << 32 | t[1];
++                f.flat = wr >> 31;
++                f.bpp = fmt.bpp;
++                f.bh = 1u << (t[3] >> 4 & 7);
++                f.bd = 1;
++                wr &= 0xfffffff;
++                f.pitch = f.flat ? wr : ROUND_UP(wr * fmt.bpp, 64);
++                if (f.flat) {
++                    wr /= fmt.bpp;
++                }
++                g = nv_img(s, &f, &fmt, GL_TEXTURE_2D, wr, hr, 1, 1, 0, true);
++                if (!g) {
++                    nv_note(s, "C 3D: target without memory: %" PRIx64 " %u x %u\n", f.base, wr, hr);
++                }
++            }
++        }
++        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, g ? g->tex : 0, 0);
++        swap[i] = sw;
++        if (g) {
++            list[i] = GL_COLOR_ATTACHMENT0 + i;
++            *w = MIN(*w, (int)wr), *h = MIN(*h, (int)hr);
++            *srgb |= sr;
++            got = i + 1;
++        }
++    }
++    {
++        NvImg *g = NULL;
++        uint32_t f = m[0xfe8 / 4];
++
++        if (m[0x1538 / 4] & 1) {
++            NvFmt fmt = f == 0x0a ? (NvFmt){ GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, 4 } :
++                        (NvFmt){ GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, 4 };
++            NvSurf z = { .inst = c->inst, .obj = nv_handle(s, c, m[0x184 / 4], NULL), .base = (uint64_t)(m[0xfe0 / 4] & 0xff) << 32 | m[0xfe4 / 4],
++                         .bh = 1u << (m[0xfec / 4] >> 4 & 7), .bd = 1 };
++
++            g = nv_img(s, &z, &fmt, GL_TEXTURE_2D, m[0x1228 / 4] & 0xfffffff, m[0x122c / 4], 1, 1, 0, true);
++            if (g) {
++                *w = MIN(*w, (int)g->w), *h = MIN(*h, (int)g->h);
++            }
++        }
++        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, g ? g->tex : 0, 0);
++        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D, g && f != 0x0a ? g->tex : 0, 0);
++        if (g && !got) {
++            got = -1;
++        }
++    }
++    glDrawBuffers(8, list);
++    if (got) {
++        GLenum e = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
++
++        if (e != GL_FRAMEBUFFER_COMPLETE) {
++            nv_note(s, "C 3D: the host does not take these targets: %x\n", e);
++            return 0;
++        }
++    }
++    return got;
++}
++
++static void nv_scissor(NvObj *o, int w, int h, bool own)
++{
++    uint32_t *m = o->m;
++    int x0 = 0, y0 = 0, x1 = w, y1 = h;
++
++    if (m[0xff4 / 4] >> 16) {
++        x0 = MAX(x0, (int)(m[0xff4 / 4] & 0xffff)), x1 = MIN(x1, (int)((m[0xff4 / 4] & 0xffff) + (m[0xff4 / 4] >> 16)));
++        y0 = MAX(y0, (int)(m[0xff8 / 4] & 0xffff)), y1 = MIN(y1, (int)((m[0xff8 / 4] & 0xffff) + (m[0xff8 / 4] >> 16)));
++    }
++    if (own && (m[0xe00 / 4] & 1)) {
++        x0 = MAX(x0, (int)(m[0xe04 / 4] & 0xffff)), x1 = MIN(x1, (int)(m[0xe04 / 4] >> 16));
++        y0 = MAX(y0, (int)(m[0xe08 / 4] & 0xffff)), y1 = MIN(y1, (int)(m[0xe08 / 4] >> 16));
++    }
++    glEnable(GL_SCISSOR_TEST);
++    glScissor(x0, y0, MAX(0, x1 - x0), MAX(0, y1 - y0));
++}
++
++static void nv_3d_clear(NvacState *s, NvChan *c, NvObj *o, uint32_t v)
++{
++    uint32_t *m = o->m;
++    uint8_t swap[8];
++    bool srgb;
++    int w, h, r = v >> 6 & 15, n;
++
++    if (!nv_gl_on(s)) {
++        return;
++    }
++    n = nv_targets(s, c, o, swap, &srgb, &w, &h);
++    if (!n) {
++        return;
++    }
++    nv_scissor(o, w, h, !(m[0x143c / 4] >> 4 & 1));
++    if ((v & 0x3c) && r < n) {
++        float q[4] = { nv_f(m[0xd80 / 4]), nv_f(m[0xd84 / 4]), nv_f(m[0xd88 / 4]), nv_f(m[0xd8c / 4]) };
++        bool sw = swap[r];
++
++        if (sw) {
++            float t = q[0];
++
++            q[0] = q[2], q[2] = t;
++        }
++        glColorMask(v >> (sw ? 4 : 2) & 1, v >> 3 & 1, v >> (sw ? 2 : 4) & 1, v >> 5 & 1);
++        glClearBufferfv(GL_COLOR, r, q);
++    }
++    if (v & 1) {
++        float z = nv_f(m[0xd90 / 4]);
++
++        glDepthMask(1);
++        glClearBufferfv(GL_DEPTH, 0, &z);
++    }
++    if (v & 2) {
++        GLint z = m[0xda0 / 4];
++
++        glStencilMask(~0u);
++        glClearBufferiv(GL_STENCIL, 0, &z);
++    }
++}
++
++static uint32_t nv_factor(uint32_t f)
++{
++    static const uint32_t d3d[0x14] = {
++        GL_ONE, GL_ZERO, GL_ONE, GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA,
++        GL_DST_COLOR, GL_ONE_MINUS_DST_COLOR, GL_SRC_ALPHA_SATURATE, GL_ONE, GL_ONE, GL_CONSTANT_COLOR, GL_ONE_MINUS_CONSTANT_COLOR,
++        GL_ONE, GL_ONE, GL_ONE, GL_ONE
++    };
++
++    if (f < 0x14) {
++        return d3d[f];
++    }
++    if (f >> 12 == 4) {                         /* 0, 1, 300-308 */
++        return f & 0xfff;
++    }
++    if (f >> 4 == 0xc00) {
++        return f - 0xc001 + GL_CONSTANT_COLOR;
++    }
++    return f == 0xc900 ? GL_SRC1_COLOR : f == 0xc901 ? GL_ONE_MINUS_SRC1_COLOR : f == 0xc902 ? GL_SRC1_ALPHA : f == 0xc903 ? GL_ONE_MINUS_SRC1_ALPHA : GL_ONE;
++}
++
++static void nv_on(GLenum e, bool on)
++{
++    if (on) {
++        glEnable(e);
++    } else {
++        glDisable(e);
++    }
++}
++
++static uint32_t nv_cmp(uint32_t f)              /* comparisons are 1-8 or 200-207 */
++{
++    return f >= 0x200 ? f : f >= 1 && f <= 8 ? GL_NEVER + f - 1 : GL_ALWAYS;
++}
++
++/* Draw n vertices. at: which, NULL: from first on. If x->data, x->list has the vertices themselves */
++static void nv_3d_draw(NvacState *s, NvChan *c, NvObj *o, uint32_t first, uint32_t n, const uint32_t *at)
++{
++    static const uint32_t pr[16] = { GL_POINTS, GL_LINES, GL_LINE_LOOP, GL_LINE_STRIP, GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN, GL_TRIANGLES, GL_TRIANGLE_STRIP,
++                                     GL_TRIANGLE_FAN, GL_LINES, GL_LINE_STRIP, GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLES, GL_TRIANGLES };
++    Nv3x *x = o->x;
++    Nv3d *g;
++    uint32_t *m = o->m, ctl = m[0x1988 / 4], *vb, stride = 0, off[16], prim = x->prim & 15;
++    NvShIn vi = { 0 }, fi = { .frag = 1 };
++    NvShOut vo, fo;
++    static uint32_t code[8192];
++    NvCode vc = { s }, fc = { s };
++    char *vt, *ft;
++    NvProg *p;
++    uint8_t swap[8];
++    bool srgb, flip;
++    int w, h, nt, k, cn;
++    float scale[16][4];
++
++    if (!n || n > 2000000 || !nv_gl_on(s) || !(m[0x17b4 / 4] & 1)) {
++        return;
++    }
++    g = s->g;
++    g->draws++;
++    nt = nv_targets(s, c, o, swap, &srgb, &w, &h);
++    if (!nt) {
++        g->skipped++;
++        nv_note(s, "C 3D: draw without a target\n");
++        return;
++    }
++    if (m[0x1798 / 4] & 1) {
++        nv_note(s, "C 3D: geometry program: not done\n");
++    }
++    /* programs */
++    memset(vi.attr, 0xff, sizeof(vi.attr));
++    k = 0;
++    for (int i = 0; i < 64; i++) {
++        if (m[0x1650 / 4 + i / 32] >> (i & 31) & 1) {
++            vi.attr[k++] = i;
++        }
++    }
++    if (m[0x164c / 4] & 1) {
++        vi.attr[k++] = 0xf0;
++    }
++    if (m[0x164c / 4] >> 4 & 1) {
++        vi.attr[k++] = 0xf1;
++    }
++    vi.maps = MIN(m[0x16ac / 4], sizeof(vi.map));
++    for (int i = 0; i < vi.maps; i++) {
++        vi.map[i] = m[0x16bc / 4 + i / 4] >> (i & 3) * 8;
++    }
++    vi.count = fi.count = ctl & 0xff;
++    vi.offset = fi.offset = ctl >> 8 & 0xff;
++    vi.smooth = fi.smooth = ctl >> 16 & 0xff;
++    vi.umask = fi.umask = ctl >> 24 & 15;
++    for (int i = 0; i < 4; i++) {
++        vi.linear[i] = fi.linear[i] = m[0x1540 / 4 + i];
++    }
++    fi.results = m[0x1298 / 4];
++    fi.multi = m[0x19a8 / 4] & 1;
++    fi.depth = m[0x19a8 / 4] >> 8 & 1;
++    if (m[0x12ec / 4] & 1) {
++        fi.alpha = nv_cmp(m[0x1314 / 4]) - GL_NEVER + 1;
++    }
++    fi.srgb = srgb && (m[0x15b8 / 4] & 1);
++    memcpy(fi.swap, swap, 8);
++    for (int i = 0; i < 32; i++) {
++        if (x->tic[2][i] & 1) {
++            uint32_t t[8];
++
++            nv_tic(s, c, o, x->tic[2][i] >> 9 & 0x3fffff, t);
++            fi.tex[i] = nv_tic_kind(t);
++        }
++    }
++    vc.f = (NvSurf){ .inst = c->inst, .obj = nv_handle(s, c, m[0x198 / 4], NULL), .flat = true };
++    fc.f = vc.f;
++    vc.f.base = ((uint64_t)(m[0xf7c / 4] & 0xff) << 32 | m[0xf80 / 4]) + m[0x140c / 4];
++    fc.f.base = ((uint64_t)(m[0xfa4 / 4] & 0xff) << 32 | m[0xfa8 / 4]) + m[0x1414 / 4];
++    cn = nv_sh_length(nv_code_get, &vc, m[0x140c / 4], code, ARRAY_SIZE(code) - 2);
++    vt = nv_sh_glsl(code, cn, m[0x140c / 4], &vi, &vo);
++    cn = nv_sh_length(nv_code_get, &fc, m[0x1414 / 4], code, ARRAY_SIZE(code) - 2);
++    ft = nv_sh_glsl(code, cn, m[0x1414 / 4], &fi, &fo);
++    p = nv_prog(s, vt, ft, &vo, &fo);
++    g_free(vt);
++    g_free(ft);
++    if (!p) {
++        g->skipped++;
++        return;
++    }
++    glUseProgram(p->p);
++    nv_cbufs(s, c, o, 0, &vo, p->p, 0, "V");
++    nv_cbufs(s, c, o, 2, &fo, p->p, 16, "P");
++    memset(scale, 0, sizeof(scale));
++    for (int i = 0; i < fo.units; i++) {
++        uint32_t t = x->tic[2][fo.t[i]], q = x->tsc[2][fo.s[i] & 15];
++
++        if (!(t & 1)) {
++            nv_note(s, "C 3D: texture %d is not set\n", fo.t[i]);
++        }
++        if (!nv_bind_tex(s, c, o, i, t >> 9 & 0x3fffff, m[0x1234 / 4] & 1 ? t >> 9 & 0x3fffff : q >> 12 & 0x1ff, scale[i])) {
++            glActiveTexture(GL_TEXTURE0 + i);
++            glBindTexture(GL_TEXTURE_2D, 0);
++        }
++    }
++    glUniform4fv(p->ts, 16, scale[0]);
++    glUniform1f(p->ar, nv_f(m[0x1310 / 4]));
++    /* a texture that had to be loaded may have changed the list of targets' contents, not the bindings; those stay */
++    if (m[0x192c / 4] & 1) {
++        glUniform4f(p->va, 2 * nv_f(m[0xa00 / 4]) / w, 2 * nv_f(m[0xa04 / 4]) / h, 2 * nv_f(m[0xa08 / 4]), 0);
++        glUniform4f(p->vb, 2 * nv_f(m[0xa0c / 4]) / w - 1, 2 * nv_f(m[0xa10 / 4]) / h - 1, 2 * nv_f(m[0xa14 / 4]) - 1, 0);
++    } else {
++        glUniform4f(p->va, 2.0f / w, 2.0f / h, 2, 0);
++        glUniform4f(p->vb, -1, -1, -1, 0);
++    }
++    /* vertices */
++    vb = g_new(uint32_t, (size_t)n * 64);
++    if (x->data) {
++        for (int i = 0; i < 16; i++) {
++            off[i] = stride;
++            stride += m[0x1ac0 / 4 + i] >> 4 & 1 ? 0 : ROUND_UP(nv_attr_size(m[0x1ac0 / 4 + i]), 4);
++        }
++        n = stride ? n * 4 / stride : 0;
++    }
++    for (int i = 0; i < 16; i++) {
++        uint32_t a = m[0x1ac0 / 4 + i], bn = a & 15, *q = m + (0x900 + bn * 16) / 4, st = q[0] & 0xfff;
++        NvSurf f = { .inst = c->inst, .obj = nv_handle(s, c, m[0x18c / 4], NULL), .flat = true };
++        uint8_t t[16];
++
++        if (!(m[0x1650 / 4 + i / 8] >> (i & 7) * 4 & 15)) {
++            continue;
++        }
++        if ((a >> 4 & 1) || (!x->data && !(q[0] >> 29 & 1))) {
++            for (uint32_t j = 0; j < n; j++) {
++                memcpy(vb + (size_t)j * 64 + i * 4, x->va[i], 16);
++            }
++            continue;
++        }
++        f.base = ((uint64_t)(q[1] & 0xff) << 32 | q[2]) + ((uint64_t)(m[0x15f4 / 4] & 0xff) << 32 | m[0x15f8 / 4]) + (a >> 5 & 0x3fff);
++        for (uint32_t j = 0; j < n; j++) {
++            if (x->data) {
++                nv_attr_unpack((uint8_t *)x->list + j * stride + off[i], a, vb + (size_t)j * 64 + i * 4);
++            } else {
++                uint64_t e = m[0x1000 / 4 + bn] & 1 ? x->inst / MAX(1, q[3]) : at ? at[j] + m[0x1434 / 4] : first + j;
++
++                {
++                    uint64_t b = f.base;
++
++                    f.base += e * st;
++                    nv_span(s, &f, 0, 0, t, nv_attr_size(a), false);
++                    f.base = b;
++                }
++                nv_attr_unpack(t, a, vb + (size_t)j * 64 + i * 4);
++            }
++        }
++    }
++    glBindVertexArray(g->vao);
++    glBindBuffer(GL_ARRAY_BUFFER, g->vbo);
++    glBufferData(GL_ARRAY_BUFFER, (size_t)n * 256, vb, GL_STREAM_DRAW);
++    for (int i = 0; i < 16; i++) {
++        glEnableVertexAttribArray(i);
++        glVertexAttribIPointer(i, 4, GL_UNSIGNED_INT, 256, (void *)(uintptr_t)(i * 16));
++    }
++    g_free(vb);
++    /* the rest of the state */
++    glViewport(0, 0, w, h);
++    nv_scissor(o, w, h, true);
++    nv_on(GL_DEPTH_TEST, (m[0x12cc / 4] & 1) && (m[0x1538 / 4] & 1));
++    glDepthMask(m[0x12e8 / 4] & 1);
++    glDepthFunc(nv_cmp(m[0x130c / 4]));
++    nv_on(GL_DEPTH_CLAMP, m[0x193c / 4] >> 3 & 3);
++    nv_on(GL_STENCIL_TEST, m[0x1380 / 4] & 1);
++    if (m[0x1380 / 4] & 1) {
++        uint32_t b = m[0x1594 / 4] & 1 ? 0 : 1;
++
++        glStencilOpSeparate(GL_FRONT, m[0x1384 / 4], m[0x1388 / 4], m[0x138c / 4]);
++        glStencilFuncSeparate(GL_FRONT, nv_cmp(m[0x1390 / 4]), m[0x1394 / 4], m[0x139c / 4]);
++        glStencilMaskSeparate(GL_FRONT, m[0x1398 / 4]);
++        glStencilOpSeparate(GL_BACK, m[(b ? 0x1384 : 0x1598) / 4], m[(b ? 0x1388 : 0x159c) / 4], m[(b ? 0x138c : 0x15a0) / 4]);
++        glStencilFuncSeparate(GL_BACK, nv_cmp(m[(b ? 0x1390 : 0x15a4) / 4]), m[(b ? 0x1394 : 0xf54) / 4], m[(b ? 0x139c : 0xf5c) / 4]);
++        glStencilMaskSeparate(GL_BACK, m[(b ? 0x1398 : 0xf58) / 4]);
++    }
++    nv_on(GL_CULL_FACE, m[0x1918 / 4] & 1);
++    if (m[0x1918 / 4] & 1) {
++        glFrontFace(m[0x191c / 4] == 0x900 ? GL_CW : GL_CCW);
++        glCullFace(m[0x1920 / 4] == 0x404 ? GL_FRONT : m[0x1920 / 4] == 0x408 ? GL_FRONT_AND_BACK : GL_BACK);
++    }
++    for (int i = 0; i < 8; i++) {
++        uint32_t cm = m[0x1a00 / 4 + (m[0xf90 / 4] & 1 ? 0 : i)], be = m[(0x1360 + (m[0x135c / 4] & 1 ? 0 : i * 4)) / 4];
++
++        flip = swap[i];
++        glColorMaski(i, cm >> (flip ? 8 : 0) & 1, cm >> 4 & 1, cm >> (flip ? 0 : 8) & 1, cm >> 12 & 1);
++        if (be & 1) {
++            glEnablei(GL_BLEND, i);
++        } else {
++            glDisablei(GL_BLEND, i);
++        }
++    }
++    if (m[0x133c / 4] & 1) {
++        glBlendFuncSeparate(nv_factor(m[0x1344 / 4]), nv_factor(m[0x1348 / 4]), nv_factor(m[0x1350 / 4]), nv_factor(m[0x1358 / 4]));
++        glBlendEquationSeparate(m[0x1340 / 4] >= 0x8000 ? m[0x1340 / 4] : GL_FUNC_ADD, m[0x134c / 4] >= 0x8000 ? m[0x134c / 4] : GL_FUNC_ADD);
++    } else {
++        glBlendFunc(nv_factor(m[0x1344 / 4]), nv_factor(m[0x1348 / 4]));
++        glBlendEquation(m[0x1340 / 4] >= 0x8000 ? m[0x1340 / 4] : GL_FUNC_ADD);
++    }
++    glBlendColor(nv_f(m[(swap[0] ? 0x1324 : 0x131c) / 4]), nv_f(m[0x1320 / 4]), nv_f(m[(swap[0] ? 0x131c : 0x1324) / 4]), nv_f(m[0x1328 / 4]));
++    nv_on(GL_POLYGON_OFFSET_FILL, m[0xdc8 / 4] & 1);
++    glPolygonOffset(nv_f(m[0x156c / 4]), nv_f(m[0x15bc / 4]) / 2);
++    if (prim == 7) {                            /* quads */
++        uint32_t *ix = g_new(uint32_t, n / 4 * 6 + 1), q = 0;
++
++        for (uint32_t j = 0; j + 3 < n; j += 4) {
++            ix[q++] = j + 3, ix[q++] = j, ix[q++] = j + 1;
++            ix[q++] = j + 3, ix[q++] = j + 1, ix[q++] = j + 2;
++        }
++        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g->ibo);
++        glBufferData(GL_ELEMENT_ARRAY_BUFFER, q * 4, ix, GL_STREAM_DRAW);
++        glDrawElements(GL_TRIANGLES, q, GL_UNSIGNED_INT, NULL);
++        g_free(ix);
++    } else {
++        glDrawArrays(pr[prim], 0, n);
++    }
++    {
++        GLenum e = glGetError();
++
++        if (e) {
++            nv_note(s, "C 3D: the host reports error %x\n", e);
++        }
++    }
++    if (s->log) {
++        nv_note(s, "C 3D: draw %u: %u vertices of kind %u on %08x, %d x %d, programs %x %x, textures %d\n", g->draws, n, prim, m[(0x204 + (m[0x121c / 4] >> 4 & 7) * 0x20) / 4],
++                w, h, m[0x140c / 4], m[0x1414 / 4], fo.units);
++    }
++}
++
++static void nv_list(Nv3x *x, uint32_t v)
++{
++    if (x->nlist == x->room) {
++        x->room = x->room ? x->room * 2 : 1024;
++        x->list = g_renew(uint32_t, x->list, x->room);
++    }
++    x->list[x->nlist++] = v;
++}
++
++static void nv_3d_const(NvacState *s, NvChan *c, NvObj *o, uint32_t v)  /* write to a constant buffer */
++{
++    Nv3x *x = o->x;
++    uint32_t a = o->m[0xf00 / 4], b = a & 127, off = (a >> 8 & 0x3fff) * 4;
++
++    if (x->cb[b]) {
++        wr32(nv_at(s, c, o, 0x198, x->cb[b] + off), v);
++    }
++    o->m[0xf00 / 4] = (a & ~0x3fff00u) | ((a + 0x100) & 0x3fff00);
++}
++
++static void nv_3d_attr(NvObj *o, uint32_t m, uint32_t v)        /* attributes of all vertices: 0300-08ff */
++{
++    Nv3x *x = o->x;
++    uint32_t i, k;
++
++    if (m < 0x340) {
++        i = (m - 0x300) / 4;
++        x->va[i][0] = v, x->va[i][1] = x->va[i][2] = 0, x->va[i][3] = 0x3f800000;
++    } else if (m >= 0x380 && m < 0x400) {
++        i = (m - 0x380) / 8, k = m >> 2 & 1;
++        x->va[i][k] = v, x->va[i][2] = 0, x->va[i][3] = 0x3f800000;
++    } else if (m >= 0x400 && m < 0x500) {
++        i = (m - 0x400) / 16, k = m >> 2 & 3;
++        if (k < 3) {
++            x->va[i][k] = v, x->va[i][3] = 0x3f800000;
++        }
++    } else if (m >= 0x500 && m < 0x600) {
++        x->va[(m - 0x500) / 16][m >> 2 & 3] = v;
++    } else if (m >= 0x880 && m < 0x8c0) {
++        for (k = 0; k < 4; k++) {
++            x->va[(m - 0x880) / 4][k] = nv_u((v >> k * 8 & 0xff) / 255.0f);
++        }
++    } else if (m >= 0x600 && m < 0x680) {
++        i = (m - 0x600) / 8, k = (m >> 2 & 1) * 2;
++        x->va[i][k] = nv_u(nv_half(v & 0xffff)), x->va[i][k + 1] = nv_u(nv_half(v >> 16));
++    }
++}
++
++static void nv_3d_method(NvacState *s, NvChan *c, NvObj *o, uint32_t m, uint32_t v)
++{
++    Nv3x *x = nv_3x(o);
++
++    switch (m) {
++    case 0x300 ... 0x8fc:
++        nv_3d_attr(o, m, v);
++        break;
++    case 0xf04 ... 0xf40:
++        nv_3d_const(s, c, o, v);
++        break;
++    case 0x1288:
++        x->cb[v >> 16 & 127] = (uint64_t)(o->m[0x1280 / 4] & 0xff) << 32 | o->m[0x1284 / 4];
++        x->cbn[v >> 16 & 127] = v & 0xffff;
++        break;
++    case 0x1694: {
++        int p = v >> 4 & 7;
++
++        x->bind[p == 3 ? 2 : p == 2 ? 1 : 0][v >> 8 & 15] = v;
++        break;
++    }
++    case 0x1444: case 0x144c: case 0x1454:
++        x->tsc[(m - 0x1444) / 8][v >> 4 & 15] = v;
++        break;
++    case 0x1448: case 0x1450: case 0x1458:
++        x->tic[(m - 0x1448) / 8][v >> 1 & 127] = v;
++        break;
++    case 0x1330: case 0x1334: case 0x1338:
++        if (s->g) {
++            s->g->epoch++;
++        }
++        break;
++    case 0x15dc:
++        x->prim = v;
++        x->inst = v >> 28 & 1 ? x->inst + 1 : v >> 30 & 1 ? x->inst : 0;
++        x->nlist = 0;
++        x->data = false;
++        break;
++    case 0xd78:
++        nv_3d_draw(s, c, o, o->m[0xd74 / 4], v, NULL);
++        break;
++    case 0x15e8:
++        nv_list(x, v);
++        break;
++    case 0x15f0:
++        nv_list(x, v & 0xffff);
++        nv_list(x, v >> 16);
++        break;
++    case 0x1304:
++        for (int i = 0; i < 4; i++) {
++            nv_list(x, v >> i * 8 & 0xff);
++        }
++        break;
++    case 0x1640:
++        x->data = true;
++        nv_list(x, v);
++        break;
++    case 0x15e0:
++        if (x->nlist) {
++            uint32_t n = x->nlist, u = o->m[0x15ec / 4] & 0x3fffffff;
++
++            if (!x->data && u && n > u && n - u < 4) {
++                n = u;                          /* the last word had some to spare */
++            }
++            nv_3d_draw(s, c, o, 0, n, x->data ? NULL : x->list);
++            x->nlist = 0;
++        }
++        o->m[0x15ec / 4] = 0;
++        break;
++    case 0x19d0:
++        nv_3d_clear(s, c, o, v);
++        break;
++    }
++}
 diff --git a/hw/display/nv_mcp79.c b/hw/display/nv_mcp79.c
 new file mode 100644
-index 0000000000..a2bc20633a
+index 0000000000..0ab2c97f72
 --- /dev/null
 +++ b/hw/display/nv_mcp79.c
-@@ -0,0 +1,344 @@
+@@ -0,0 +1,1366 @@
 +/*
 + * NVIDIA GeForce 9400M (NVAC, the graphics part of the MCP79 chipset), as in the Mac mini 3,1: enough of it for Apple's firmware
 + * driver to set a mode and draw on the screen.
@@ -419,6 +2375,7 @@ index 0000000000..a2bc20633a
 +#include "hw/i2c/bitbang_i2c.h"
 +#include "hw/display/edid.h"
 +#include "hw/display/i2c-ddc.h"
++#include "system/address-spaces.h"
 +#include "ui/console.h"
 +#include "ui/surface.h"
 +
@@ -427,14 +2384,69 @@ index 0000000000..a2bc20633a
 +
 +#define NV_MMIO   (16 * MiB)
 +#define NV_VRAM   (256 * MiB)
++#define NV_STOLEN 0xfd00000000ULL       /* the video memory's address in system memory: it is borrowed from there */
 +#define DDC_PORT  3
++
++#define TYPE_NVWIN "nv-mcp79-window"
++OBJECT_DECLARE_SIMPLE_TYPE(NvWin, NVWIN)
++
++struct NvWin {
++    IOMMUMemoryRegion parent_obj;
++    NvacState *s;
++    uint32_t reg;                       /* 1708 or 170c: the DMA object that describes this window */
++};
++
++typedef struct Nv3d Nv3d;
++
++typedef struct NvObj {
++    uint64_t at;                        /* its instance memory, 0: none */
++    uint32_t cls;
++    uint32_t m[0x800];                  /* the methods as last written */
++    bool ask;                           /* a notification is wanted */
++    uint32_t *data, have, row;          /* 2D: pixels that come with the commands */
++    void *x;                            /* 3D: Nv3x */
++} NvObj;
++
++typedef struct NvTile {                 /* window that shows tiled memory as plain lines */
++    bool on;
++    uint64_t at;                        /* in video memory */
++    uint32_t pitch, rows, bh;           /* bytes; gobs of 4 lines; gobs in a block */
++} NvTile;
++
++typedef struct NvChan {
++    bool on, ib, wait;                  /* wait: stopped at a semaphore */
++    uint64_t inst, push, ht;            /* instance block, push buffer's DMA object, handle table (video memory) */
++    uint32_t htn;
++    uint64_t ibase;                     /* ring of push buffer pieces */
++    uint32_t ibn, ibget, ibput;
++    uint64_t get, put, ret;             /* in the piece that runs */
++    uint64_t top;                       /* how far the pieces of the main level came: the others are subroutines */
++    bool deep;
++    uint32_t mthd, sub, left, ref;
++    bool fixed;
++    NvObj *o[8];
++    uint32_t sem[3];
++    uint64_t wat;                       /* what it waits for: this word to be wval, or not less */
++    uint32_t wval;
++    bool wge;
++} NvChan;
++
++typedef struct NvEvo {
++    uint32_t get, put;
++    uint32_t mthd, left;
++    bool wait;
++    uint32_t m[0x400], arm[0x400];
++} NvEvo;
 +
 +struct NvacState {
 +    PCIDevice parent_obj;
-+    MemoryRegion mmio, vram, bar3, io;
++    MemoryRegion mmio, vram, io, stolen, spare;
++    NvWin bar1, bar3;                   /* the windows on GPU virtual memory */
 +    QemuConsole *con;
 +    uint32_t *r;
 +    uint32_t evo[0x400], arm[0x400];    /* core channel methods: written, in use */
++    uint32_t which;                     /* heads that the mode change is about, as in 610030 */
++    uint32_t old[0x400];                /* in use before the mode change that is going on */
 +    uint64_t delay;
 +    int super;                          /* supervisor step in progress: 1-3, 0 none */
 +    bitbang_i2c_interface bb;
@@ -442,8 +2454,20 @@ index 0000000000..a2bc20633a
 +    bool scl, sda;
 +    uint32_t sw, sh, soff, spitch, sfmt;
 +    FILE *log;
++    bool bt;                    /* MACEFI_NVBT: log the callers too */
 +    uint32_t la, lv, ln;        /* repeated reads are logged once */
++    NvChan ch[128];
++    NvTile tile[8];
++    uint8_t *shadow;                    /* the screen as plain lines */
++    bool sflat, scur;
++    uint32_t notes;
++    Nv3d *g;                            /* the 3D engine's host side */
++    NvEvo ev[5];                        /* display channels with a push buffer: core, base 0-1, overlay 0-1 */
++    QEMUTimer *vbl, *alarm;
++    uint32_t frames, curpos;
 +};
++
++int macefi_callers(uint64_t *pc, int n);
 +
 +static void nv_log(NvacState *s, char dir, uint32_t a, uint32_t v, unsigned n)
 +{
@@ -460,7 +2484,16 @@ index 0000000000..a2bc20633a
 +    s->ln = 0;
 +    s->la = dir == 'R' ? a : ~0u;
 +    s->lv = v;
-+    fprintf(s->log, "%c%u %06x %08x\n", dir, n, a, v);
++    fprintf(s->log, "%c%u %06x %08x", dir, n, a, v);
++    if (s->bt && (a < 0x700000 || a >= 0x800000)) {
++        uint64_t pc[14];
++        int k = macefi_callers(pc, 14);
++
++        for (int i = 0; i < k; i++) {
++            fprintf(s->log, " %" PRIx64, pc[i] & 0xffffffffffULL);
++        }
++    }
++    fprintf(s->log, "\n");
 +    fflush(s->log);
 +}
 +
@@ -471,10 +2504,702 @@ index 0000000000..a2bc20633a
 +    return at < NV_VRAM ? memory_region_get_ram_ptr(&s->vram) + at : NULL;
 +}
 +
++static uint64_t rd64(uint64_t a)
++{
++    uint64_t v = 0;
++
++    address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED, &v, 8);
++    return le64_to_cpu(v);
++}
++
++/* A pointer in a page table entry: video memory is a piece of system memory too. target 0: video */
++static uint64_t nv_phys(uint64_t e, int target)
++{
++    return (e & 0xfffffff000ULL) + (target ? 0 : NV_STOLEN);
++}
++
++/*
++ * GPU virtual address to system physical address, by way of the page directory of the channel whose instance block is at inst (video
++ * memory). A directory entry is for 512 MB, with 4 KB or 64 KB pages. *kind is the tiling of the page. ~0: not there.
++ */
++static uint64_t nv_vm(NvacState *s, uint64_t inst, uint64_t va, unsigned *kind)
++{
++    uint64_t pde = rd64(NV_STOLEN + inst + 0x200 + (va >> 29 & 0x7ff) * 8), e, size;
++    int shift = (pde & 3) == 1 ? 16 : 12;
++
++    if (!(pde & 3) || va >> 40) {
++        return ~0ULL;
++    }
++    e = rd64(nv_phys(pde, pde >> 2 & 3) + ((va & 0x1fffffff) >> shift) * 8);
++    if (!(e & 1)) {
++        return ~0ULL;
++    }
++    if (kind) {
++        *kind = e >> 40 & 0x7f;
++    }
++    /* bits 9-7: the page is part of a run of 2^n, which may all have the address of the first */
++    size = 1ULL << (shift + (e >> 7 & 7));
++    e = nv_phys(e, e >> 4 & 3);
++    return (e & (size - 1)) ? e + (va & ((1ULL << shift) - 1)) : e + (va & (size - 1));
++}
++
++/* A DMA object at obj (video memory): where its address a is in system memory */
++static uint64_t nv_dma(NvacState *s, uint64_t inst, uint64_t obj, uint64_t a, unsigned *kind)
++{
++    uint64_t d0 = rd64(NV_STOLEN + obj), d1 = rd64(NV_STOLEN + obj + 8);
++    uint64_t limit = d0 >> 32 | (d1 >> 56) << 32, base = (d1 & 0xffffffff) | (d1 >> 32 & 0xff) << 32;
++
++    if (base + a > limit) {
++        return ~0ULL;
++    }
++    switch (d0 >> 16 & 3) {
++    case 0:                             /* by way of the page tables */
++        return nv_vm(s, inst, base + a, kind);
++    case 1:
++        return NV_STOLEN + base + a;
++    default:
++        return base + a;
++    }
++}
++
++static uint32_t rd32(uint64_t a)
++{
++    uint32_t v = 0;
++
++    if (a != ~0ULL) {
++        address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED, &v, 4);
++    }
++    return le32_to_cpu(v);
++}
++
++static void wr32(uint64_t a, uint32_t v)
++{
++    if (a != ~0ULL) {
++        v = cpu_to_le32(v);
++        address_space_write(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED, &v, 4);
++    }
++}
++
++static void G_GNUC_PRINTF(2, 3) nv_note(NvacState *s, const char *f, ...)
++{
++    va_list v;
++
++    if (s->log) {
++        va_start(v, f);
++        vfprintf(s->log, f, v);
++        va_end(v);
++        fflush(s->log);
++    }
++}
++
++/* ---- interrupts ---- */
++static uint32_t nv_intr(NvacState *s)
++{
++    uint32_t *r = s->r, v = 0;
++
++    v |= (r[0x1100 / 4] & r[0x1140 / 4]) ? 1u << 28 : 0;
++    v |= (r[0x2100 / 4] & r[0x2140 / 4]) ? 1u << 8 : 0;
++    v |= (r[0x9100 / 4] & r[0x9140 / 4]) ? 1u << 20 : 0;
++    v |= (r[0x400100 / 4] & r[0x40013c / 4]) ? 1u << 12 : 0;
++    v |= ((r[0x610020 / 4] & r[0x610028 / 4]) || (r[0x610024 / 4] & r[0x61002c / 4])) ? 1u << 26 : 0;
++    return v;
++}
++
++static void nv_irq(NvacState *s)
++{
++    pci_set_irq(&s->parent_obj, (s->r[0x140 / 4] & 1) && nv_intr(s));
++}
++
++static void nv_chan_run(NvacState *s, int n);
++static void evo_run(NvacState *s, int n);
++
++static void nv_vblank(void *o)
++{
++    NvacState *s = o;
++
++    timer_mod(s->vbl, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
++    s->frames++;
++    s->r[0x610024 / 4] |= 0xc;
++    nv_irq(s);
++    for (int i = 0; i < 128; i++) {
++        if (s->ch[i].wait) {
++            nv_chan_run(s, i);
++        }
++    }
++    for (int i = 1; i < 5; i++) {
++        if (s->ev[i].wait) {
++            evo_run(s, i);
++        }
++    }
++}
++
++static void nv_alarm(void *o)
++{
++    NvacState *s = o;
++
++    s->r[0x9100 / 4] |= 1;
++    nv_irq(s);
++}
++
++/* ---- command channels ---- */
++
++/* The object that a channel calls handle h, by way of its handle table. Instance memory address, 0: none */
++static uint64_t nv_handle(NvacState *s, NvChan *c, uint32_t h, uint32_t *ctx)
++{
++    for (uint32_t i = 0; i < c->htn; i++) {
++        uint64_t e = rd64(NV_STOLEN + c->ht + i * 8);
++
++        if ((uint32_t)e == h && e >> 32) {
++            if (ctx) {
++                *ctx = e >> 32;
++            }
++            return c->inst + ((e >> 32 & 0xfffff) << 4);
++        }
++    }
++    return 0;
++}
++
++static void nv_obj_free(NvObj *o);
++
++static void nv_chan_load(NvacState *s, int n)
++{
++    NvChan *c = &s->ch[n];
++    uint32_t e = s->r[0x2600 / 4 + n], f[0x40];
++    uint64_t at = NV_STOLEN + ((uint64_t)(e & 0xfffffff) << 8);
++
++    for (int i = 0; i < 0x40; i++) {
++        f[i] = rd32(at + i * 4);
++    }
++    for (int i = 0; i < 8; i++) {
++        nv_obj_free(c->o[i]);
++    }
++    memset(c, 0, sizeof(*c));
++    c->on = e >> 31;
++    c->inst = (uint64_t)(f[0x98 / 4] & 0xfffffff) << 12;
++    c->push = c->inst + ((uint64_t)(f[0x48 / 4] & 0xfffff) << 4);
++    c->ht = c->inst + ((uint64_t)(f[0x80 / 4] & 0xfffff) << 4);
++    c->htn = 1u << (9 + (f[0x80 / 4] >> 27 & 7));
++    c->ibase = f[0x50 / 4] | (uint64_t)(f[0x54 / 4] & 0xff) << 32;
++    c->ibn = 1u << (f[0x54 / 4] >> 16 & 31);
++    c->ib = f[0x54 / 4] >> 16 & 31;
++    if (!c->ib) {
++        c->put = f[2] | (uint64_t)f[3] << 32;
++        c->get = f[4] | (uint64_t)f[5] << 32;
++    }
++    c->on &= c->inst != 0;
++    if (c->on && s->log) {
++        nv_note(s, "C channel %d inst %" PRIx64 " push %" PRIx64 " table %" PRIx64 "+%x ring %" PRIx64 "+%x put %" PRIx64 " get %" PRIx64 "\n", n,
++                c->inst, c->push, c->ht, c->htn, c->ibase, c->ib ? c->ibn : 0, c->put, c->get);
++        for (int i = 0; i < 0x40; i += 8) {
++            nv_note(s, "C   %02x: %08x %08x %08x %08x %08x %08x %08x %08x\n", i * 4, f[i], f[i + 1], f[i + 2], f[i + 3], f[i + 4], f[i + 5],
++                    f[i + 6], f[i + 7]);
++        }
++    }
++}
++
++#include "nv_2d.c.inc"
++
++/* Where a method that names a DMA object (in m[dma]) and an offset points. */
++static uint64_t nv_at(NvacState *s, NvChan *c, NvObj *o, uint32_t dma, uint64_t off)
++{
++    uint64_t obj = nv_handle(s, c, o->m[dma / 4], NULL);
++
++    return obj ? nv_dma(s, c->inst, obj, off, NULL) : ~0ULL;
++}
++
++#include "nv_3d.c.inc"
++
++static void nv_obj_free(NvObj *o)
++{
++    if (o) {
++        g_free(o->data);
++        if (o->x) {
++            g_free(((Nv3x *)o->x)->list);
++        }
++        g_free(o->x);
++    }
++    g_free(o);
++}
++
++static void nv_notify(NvacState *s, NvChan *c, NvObj *o, uint32_t off)
++{
++    nv_3d_sync(s);
++
++    uint64_t t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), a = nv_at(s, c, o, 0x180, off);
++
++    wr32(a, t);
++    wr32(a + 4, t >> 32);
++    wr32(a + 8, 0);
++    wr32(a + 12, 0);
++}
++
++/* 3D and compute: write a number, or a counter, and the time to memory. Address, number and kind are the last four methods up to m */
++static void nv_report(NvacState *s, NvChan *c, NvObj *o, uint32_t m, uint32_t v)
++{
++    uint32_t *q = o->m + m / 4 - 3;
++    uint64_t t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), a = (uint64_t)(q[0] & 0xff) << 32 | q[1];
++
++    a = nv_at(s, c, o, o->cls == 0x50c0 ? 0x1a4 : 0x18c, a);
++    nv_3d_sync(s);
++    if ((v & 3) == 1) {
++        return;
++    }
++    wr32(a, (v & 3) == 0 ? q[2] : 0);
++    if (!(v >> 28 & 1)) {
++        wr32(a + 4, 0);
++        wr32(a + 8, t);
++        wr32(a + 12, t >> 32);
++    }
++}
++
++static void nv_method(NvacState *s, int n, uint32_t sub, uint32_t m, uint32_t v)
++{
++    NvChan *c = &s->ch[n];
++    NvObj *o = c->o[sub];
++
++    if (s->notes < 4000000) {
++        s->notes++;
++        nv_note(s, "M %d %04x %04x %08x\n", n, o ? o->cls : 0, m, v);
++    }
++    if (m == 0) {
++        uint32_t ctx = 0;
++        uint64_t at = nv_handle(s, c, v, &ctx);
++
++        nv_obj_free(c->o[sub]);
++        o = c->o[sub] = g_new0(NvObj, 1);
++        o->at = at;
++        o->cls = at ? rd32(NV_STOLEN + at) & 0xffff : 0;
++        nv_note(s, "C channel %d sub %d object %08x class %04x context %08x\n", n, sub, v, o->cls, ctx);
++        return;
++    }
++    if (m < 0x100) {
++        uint64_t a = (uint64_t)(c->sem[0] & 0xff) << 32 | c->sem[1];
++
++        switch (m) {
++        case 0x10: case 0x14: case 0x18:
++            c->sem[(m - 0x10) / 4] = v;
++            break;
++        case 0x1c:
++            a = nv_vm(s, c->inst, a, NULL);
++            if ((v & 7) == 2) {
++                nv_3d_sync(s);
++                wr32(a, c->sem[2]);
++            } else if ((v & 7) == 1) {
++                c->wait = true, c->wat = a, c->wval = c->sem[2], c->wge = false;
++            } else if ((v & 7) == 4) {
++                c->wait = true, c->wat = a, c->wval = c->sem[2], c->wge = true;
++            }
++            break;
++        case 0x50:
++            c->ref = v;
++            break;
++        case 0x60:
++            c->sem[0] = v;
++            break;
++        case 0x64:
++            c->sem[1] = v;
++            break;
++        case 0x68: case 0x6c: {
++            uint64_t d = nv_handle(s, c, c->sem[0], NULL), w = d ? nv_dma(s, c->inst, d, c->sem[1], NULL) : ~0ULL;
++
++            if (m == 0x6c) {
++                nv_3d_sync(s);
++                wr32(w, v);
++            } else {
++                c->wait = w != ~0ULL, c->wat = w, c->wval = v, c->wge = false;
++            }
++            break;
++        }
++        }
++        return;
++    }
++    if (!o) {
++        return;
++    }
++    o->m[m / 4] = v;
++    if (m == 0x104) {
++        o->ask = true;
++    } else if (m == 0x100 && o->ask) {
++        o->ask = false;
++        nv_notify(s, c, o, 0);
++    } else if (o->cls == 0x502d) {
++        nv_2d_method(s, c, o, m, v);
++    } else if ((o->cls == 0x8397 && m == 0x1b0c) || (o->cls == 0x50c0 && m == 0x31c)) {
++        nv_report(s, c, o, m, v);
++    } else if (o->cls == 0x8397) {
++        nv_3d_method(s, c, o, m, v);
++    } else if (o->cls == 0x5039 && m == 0x328) {
++        nv_copy(s, c, o);
++        nv_notify(s, c, o, 0x10);
++    }
++}
++
++/* Run what the driver has put in the channel's push buffer */
++static void nv_chan_run(NvacState *s, int n)
++{
++    NvChan *c = &s->ch[n];
++    int guard = 0;
++
++    if (!c->on || (s->r[0x2504 / 4] & 1)) {
++        return;
++    }
++    while (guard++ < 50000000) {
++        uint32_t w;
++        uint64_t a;
++
++        if (c->wait) {                          /* look at the semaphore again */
++            uint32_t v = rd32(c->wat);
++
++            if (c->wge ? (int32_t)(v - c->wval) < 0 : v != c->wval) {
++                return;
++            }
++            c->wait = false;
++        }
++        if (c->get == c->put) {
++            uint64_t e;
++
++            if (!c->deep) {
++                c->top = c->get;
++            }
++
++            if (!c->ib || c->ibget == c->ibput) {
++                return;
++            }
++            a = nv_dma(s, c->inst, c->push, c->ibase + c->ibget * 8, NULL);
++            e = a == ~0ULL ? 0 : rd64(a);
++            c->get = e & 0xfffffffffcULL;
++            c->put = c->get + ((e >> 42 & 0x1fffff) << 2);
++            c->ibget = (c->ibget + 1) & (c->ibn - 1);
++            c->deep = e >> 41 & 1;
++            nv_note(s, "C channel %d piece %" PRIx64 " to %" PRIx64 "\n", n, c->get, c->put);
++            continue;
++        }
++        a = nv_dma(s, c->inst, c->push, c->get, NULL);
++        if (a == ~0ULL) {
++            nv_note(s, "C channel %d: no memory at %" PRIx64 "\n", n, c->get);
++            c->get = c->put;
++            return;
++        }
++        w = rd32(a);
++        c->get += 4;
++        if (c->left) {
++            c->left--;
++            nv_method(s, n, c->sub, c->mthd, w);
++            c->mthd += c->fixed ? 0 : 4;
++        } else if ((w & 0xe0000003) == 0x20000000) {
++            c->get = w & 0x1ffffffc;
++        } else if ((w & 3) == 1) {
++            c->get = w & 0xfffffffc;
++        } else if ((w & 3) == 2) {
++            c->ret = c->get;
++            c->get = w & 0xfffffffc;
++        } else if (w == 0x00020000) {
++            c->get = c->ret;
++        } else if ((w & 0xffff0003) == 0x00030000) {
++            c->mthd = w & 0x1ffc;
++            c->sub = w >> 13 & 7;
++            c->fixed = true;
++            c->left = rd32(nv_dma(s, c->inst, c->push, c->get, NULL)) & 0xffffff;
++            c->get += 4;
++        } else if ((w & 0xa0030003) == 0) {
++            c->mthd = w & 0x1ffc;
++            c->sub = w >> 13 & 7;
++            c->fixed = w >> 30 & 1;
++            c->left = w >> 18 & 0x7ff;
++        } else {
++            nv_note(s, "C channel %d: strange command %08x at %" PRIx64 "\n", n, w, c->get - 4);
++        }
++    }
++}
++
++/* ---- the display's channels with a push buffer ---- */
++static uint64_t evo_push(NvacState *s, int n)
++{
++    uint32_t p = s->r[(0x610204 + n * 0x10) / 4];
++
++    return ((uint64_t)(p & ~0xfu) << 8) + ((p & 3) == 1 ? NV_STOLEN : 0);
++}
++
++/* The DMA object with handle h of display channel n */
++static uint64_t evo_handle(NvacState *s, int n, uint32_t h)
++{
++    uint64_t inst = (uint64_t)(s->r[0x610010 / 4] & ~0xfu) << 8;
++
++    for (uint32_t i = 0; h && i < 0x2000; i += 8) {
++        uint64_t e = rd64(NV_STOLEN + inst + i);
++
++        if ((uint32_t)e == h && e >> 60 == n) {
++            return inst + (e >> 42 & 0x3ffff);
++        }
++    }
++    return 0;
++}
++
++static uint64_t evo_at(NvacState *s, int n, uint32_t h, uint64_t off)
++{
++    uint64_t obj = evo_handle(s, n, h);
++
++    uint64_t at = obj ? nv_dma(s, 0, obj, off, NULL) : ~0ULL;
++
++    if (at == ~0ULL && h) {
++        uint64_t inst = (uint64_t)(s->r[0x610010 / 4] & ~0xfu) << 8;
++
++        nv_note(s, "C display %d: nothing at %x of handle %08x (object %" PRIx64 ", instance memory %" PRIx64 ")\n", n, (uint32_t)off, h, obj, inst);
++        for (int i = 0, k = 0; s->log && !obj && i < 0x10000 && k < 40; i += 8) {
++            uint64_t e = rd64(NV_STOLEN + inst + i);
++            if (e) {
++                nv_note(s, "C   %04x: %08x %08x\n", i, (uint32_t)e, (uint32_t)(e >> 32));
++                k++;
++            }
++        }
++    }
++    return at;
++}
++
++/* An update of a channel is finished: say so in the notifier that it names */
++static void evo_done(NvacState *s, int n)
++{
++    uint32_t *m = s->ev[n].arm, t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >> 10;
++
++    if (n == 0) {
++        if (m[0x84 / 4] & 0x80000000) {
++            uint64_t a = evo_at(s, 0, m[0x88 / 4], m[0x84 / 4] & 0xffc);
++
++            wr32(a, rd32(a) | 1);
++            if (m[0x84 / 4] & 0x40000000) {
++                s->r[0x610020 / 4] |= 1;
++                nv_irq(s);
++            }
++        }
++    } else {
++        if (m[0xa4 / 4]) {
++            uint64_t a = evo_at(s, n, m[0xa4 / 4], m[0xa0 / 4] & 0xffc);
++
++            wr32(a, 0x40000000 | (t & 0x3fff) << 16 | (s->frames & 0xffff));
++            if (m[0xa0 / 4] & 0x40000000) {
++                s->r[0x610020 / 4] |= 1 << n;
++                nv_irq(s);
++            }
++        }
++        if (m[0x94 / 4]) {
++            wr32(evo_at(s, n, m[0x94 / 4], m[0x88 / 4] & 0xffc), m[0x90 / 4]);
++        }
++    }
++}
++
++/* Method 8c: "what can this display do", answered in the notifier (layout: Nvidia's cl887d.h, CORE_NOTIFIER_2) */
++static void evo_caps(NvacState *s)
++{
++    uint64_t a = evo_at(s, 0, s->ev[0].m[0x88 / 4], s->ev[0].m[0x84 / 4] & 0xffc);
++    uint32_t n[73] = { 0 };
++
++    for (int i = 0; i < 4; i++) {
++        uint32_t sor = s->r[0x6101e0 / 4 + i];
++
++        n[9 + 2 * i] = s->r[0x6101d0 / 4 + i] & 0xb;
++        n[17 + 2 * i] = (sor & 0xf) | (sor >> 8 & 3) << 4 | (sor >> 11 & 1) * 0xc0 | (sor >> 24 & 3) << 10;
++        n[33 + 2 * i] = s->r[0x6101f0 / 4 + i] & 0x43;
++        for (int k = 0; k < 4 && i < 2; k++) {
++            n[41 + 8 * i + k] = s->r[0x610190 / 4 + 4 * i + k];
++        }
++        n[41 + 8 * i] &= 1;
++    }
++    for (int i = 2; i < 73; i++) {
++        wr32(a + 4 * i, n[i]);
++    }
++    wr32(a, 0);
++    wr32(a + 4, 7);                             /* done; can show both kinds of memory */
++}
++
++static void evo_method(NvacState *s, uint32_t m, uint32_t v);
++
++static void evo_run(NvacState *s, int n)
++{
++    NvEvo *e = &s->ev[n];
++    uint64_t base = evo_push(s, n);
++
++    for (int guard = 0; e->get != e->put && guard < 100000; guard++) {
++        uint32_t w;
++
++        if (n == 0 && s->super) {
++            return;
++        }
++        w = rd32(base + e->get);
++        e->get += 4;
++        if (e->left) {
++            e->left--;
++            nv_note(s, "E %d %04x %08x\n", n, e->mthd, w);
++            if (n == 0) {
++                e->m[e->mthd / 4] = w;
++                if (e->mthd == 0x80) {
++                    memcpy(e->arm, e->m, sizeof(e->m));
++                }
++                evo_method(s, e->mthd, w);
++                if (e->mthd == 0x8c) {
++                    evo_caps(s);
++                }
++                if (e->mthd == 0x80 && !s->super) {
++                    evo_done(s, 0);
++                }
++            } else {
++                e->m[e->mthd / 4] = w;
++                if (e->mthd == 0x80) {
++                    uint64_t a = e->m[0x94 / 4] ? evo_at(s, n, e->m[0x94 / 4], e->m[0x88 / 4] & 0xffc) : ~0ULL;
++
++                    /* a new page waits until the drawing engine says that it is ready */
++                    if (a != ~0ULL && rd32(a) != e->m[0x8c / 4]) {
++                        if (!e->wait) {
++                            nv_note(s, "C display %d waits at %" PRIx64 " for %08x, has %08x\n", n, a, e->m[0x8c / 4], rd32(a));
++                        }
++                        e->wait = true;
++                        e->get -= 4, e->left++;
++                        return;
++                    }
++                    e->wait = false;
++                    memcpy(e->arm, e->m, sizeof(e->m));
++                    evo_done(s, n);
++                }
++            }
++            e->mthd = (e->mthd + 4) & 0xffc;
++        } else if ((w & 0xe0000000) == 0x20000000) {
++            e->get = w & 0xffc;
++        } else {
++            e->mthd = w & 0xffc;
++            e->left = w >> 18 & 0x7ff;
++        }
++    }
++}
++
++static IOMMUTLBEntry nv_win_translate(IOMMUMemoryRegion *m, hwaddr a, IOMMUAccessFlags f, int idx)
++{
++    NvWin *w = NVWIN(m);
++    NvacState *s = w->s;
++    uint32_t d = s->r[w->reg / 4];
++    uint64_t inst = (uint64_t)(s->r[0x1704 / 4] & 0xfffffff) << 12, t;
++    IOMMUTLBEntry e = { .target_as = &address_space_memory, .iova = a & ~0xfffULL, .addr_mask = 0xfff, .perm = IOMMU_RW };
++
++    if (!(d & 0x80000000)) {
++        t = w->reg == 0x1708 ? NV_STOLEN + e.iova : ~0ULL;
++    } else {
++        t = nv_dma(s, inst, inst + ((uint64_t)(d & 0xfffffff) << 4), e.iova, NULL);
++    }
++    if (t == ~0ULL) {
++        if (s->log) {
++            fprintf(s->log, "F4 %06x %08x\n", w->reg, (uint32_t)a);
++        }
++        t = NV_STOLEN - 0x1000;         /* nothing there: a spare page */
++    }
++    e.translated_addr = t;
++    return e;
++}
++
++/* The page tables may have changed */
++static void nv_win_flush(NvacState *s)
++{
++    NvWin *w[] = { &s->bar1, &s->bar3 };
++
++    for (int i = 0; i < 2; i++) {
++        IOMMUTLBEvent ev = {
++            .type = IOMMU_NOTIFIER_UNMAP,
++            .entry = { .target_as = &address_space_memory, .addr_mask = memory_region_size(MEMORY_REGION(w[i])) - 1 },
++        };
++        memory_region_notify_iommu(&w[i]->parent_obj, 0, ev);
++    }
++}
++
++static int nv_win_index(IOMMUMemoryRegion *m, MemTxAttrs attrs)
++{
++    return 0;
++}
++
++static int nv_win_indexes(IOMMUMemoryRegion *m)
++{
++    return 1;
++}
++
++static void nv_win_class(ObjectClass *c, const void *data)
++{
++    IOMMU_MEMORY_REGION_CLASS(c)->translate = nv_win_translate;
++    IOMMU_MEMORY_REGION_CLASS(c)->attrs_to_index = nv_win_index;
++    IOMMU_MEMORY_REGION_CLASS(c)->num_indexes = nv_win_indexes;
++}
++
++static const TypeInfo nv_win_info = {
++    .name = TYPE_NVWIN,
++    .parent = TYPE_IOMMU_MEMORY_REGION,
++    .instance_size = sizeof(NvWin),
++    .class_init = nv_win_class,
++};
++
 +/* 610200: state of the core channel in bits 20-16 */
 +static uint32_t evo_state(uint32_t c)
 +{
 +    return !(c & 1) ? 0 : c & 2 ? 0xb : c & 0x20 ? 5 : 8;
++}
++
++/* 610794-6107b3, 610a00-61147f: the methods as the driver can read them back; first the new value, 4 bytes on the one still in use.
++ * Register names: nouveau; the fields were checked against what Apple's driver takes from each. 610a78 is unknown: 0. */
++static bool evo_mirror(NvacState *s, uint32_t a, uint32_t *v)
++{
++    static const uint16_t head[][2] = {
++        { 0x0ad0, 0x04 }, { 0x0a48, 0x08 }, { 0x0af8, 0x14 }, { 0x0b00, 0x18 }, { 0x0ae8, 0x1c }, { 0x0af0, 0x20 }, { 0x0b08, 0x24 },
++        { 0x0b10, 0x28 }, { 0x0b18, 0x68 }, { 0x0b20, 0x6c }, { 0x0ac8, 0x70 }, { 0x0a58, 0x80 }, { 0x0a50, 0xa4 }, { 0x0ae0, 0xa8 },
++        { 0x0b40, 0xc8 }, { 0x0b38, 0xd4 }, { 0x0b48, 0xd8 }, { 0x0b50, 0xdc }, { 0x0a18, 0x100 }, { 0x0ab8, 0x104 },
++    };
++    uint32_t *m = a & 4 ? s->old : s->arm, b = a & ~4u, h;
++
++    if (a >= 0x610794 && a < 0x6107b4) {        /* SOR; pairs start at 4 here */
++        *v = (a & 4 ? s->arm : s->old)[(0x600 + ((a - 0x610794) >> 3) * 0x40) / 4];
++        return true;
++    }
++    if (a >= 0x610b58 && a < 0x610b70) {
++        *v = m[(0x400 + ((b - 0x610b58) >> 3) * 0x80) / 4];
++        return true;
++    }
++    if (a >= 0x610b80 && a < 0x610b98) {
++        *v = m[(0x700 + ((b - 0x610b80) >> 3) * 0x40) / 4];
++        return true;
++    }
++    if (a < 0x610a00 || a >= 0x610a00 + 2 * 0x540) {
++        return false;
++    }
++    h = (a - 0x610a00) / 0x540;
++    b -= h * 0x540 + 0x610000;
++    for (int i = 0; i < ARRAY_SIZE(head); i++) {
++        if (head[i][0] == b) {
++            *v = m[(0x800 + h * 0x400 + head[i][1]) / 4];
++            return true;
++        }
++    }
++    return false;
++}
++
++/* The sequencer: a small program that writes registers with exact timing (byte codes: nouveau's hwsq.h) */
++static void nv_write(void *o, hwaddr a, uint64_t v, unsigned n);
++
++static void nv_hwsq(NvacState *s, uint32_t at)
++{
++    uint8_t *c = (uint8_t *)&s->r[0x080000 / 4];
++    uint32_t addr = 0, data = 0;
++
++    for (int guard = 0; guard < 2000 && at < 0x1000 && c[at] != 0x7f; guard++) {
++        uint8_t op = c[at];
++
++        switch (op) {
++        case 0x42: data = (data & 0xffff0000) | lduw_le_p(c + at + 1); at += 3; break;
++        case 0xe2: data = ldl_le_p(c + at + 1); at += 5; break;
++        case 0x40: case 0xe0:
++            addr = op == 0x40 ? (addr & 0xffff0000) | lduw_le_p(c + at + 1) : ldl_le_p(c + at + 1);
++            at += op == 0x40 ? 3 : 5;
++            nv_note(s, "Q %06x %08x\n", addr, data);
++            if (addr < 0x1000000) {
++                nv_write(s, addr & ~3u, data, 4);
++            }
++            break;
++        case 0x5f: at += 3; break;              /* wait for a flag: true at once */
++        default: at++;                          /* a delay (00-3f) or a flag (80-df) */
++        }
++    }
 +}
 +
 +static void evo_method(NvacState *s, uint32_t m, uint32_t v)
@@ -488,10 +3213,25 @@ index 0000000000..a2bc20633a
 +    for (int h = 0; h < 2; h++) {
 +        mode |= memcmp(s->evo + 0x201 + h * 0x100, s->arm + 0x201 + h * 0x100, 0x2c) != 0;
 +    }
++    if (!s->super) {
++        memcpy(s->old, s->arm, sizeof(s->old));
++    }
 +    memcpy(s->arm, s->evo, sizeof(s->arm));
 +    if (mode) {
++        s->which = 0;          /* which heads: 20 anything, 80 output, 200 clock; one bit higher for head 1 */
++        for (int h = 0; h < 2; h++) {
++            bool own = false;
++
++            for (int i = 0x400 / 4; i < 0x800 / 4; i += 0x10) {
++                own |= ((s->old[i] | s->arm[i]) >> h & 1) && s->old[i] != s->arm[i];
++            }
++            if (own || memcmp(s->old + 0x201 + h * 0x100, s->arm + 0x201 + h * 0x100, 0x2c)) {
++                s->which |= 0x2a0 << h;
++            }
++        }
 +        s->super = 1;
 +        s->r[0x610024 / 4] |= 0x10;
++        nv_irq(s);
 +    } else {
 +        s->r[0x610300 / 4] &= 0x7fffffff;
 +    }
@@ -507,18 +3247,78 @@ index 0000000000..a2bc20633a
 +static uint32_t nv_reg(NvacState *s, uint32_t a)
 +{
 +    uint64_t t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    uint32_t v;
 +
 +    if (a >= 0x700000 && a < 0x800000) {
 +        uint32_t *p = pramin(s, a);
 +        return p ? *p : 0;
 +    }
++    if (a >= 0x088000 && a < 0x088100 && a != 0x088050) {        /* copy of the PCI configuration registers */
++        return pci_get_long(s->parent_obj.config + (a & 0xfc));
++    }
++    if (a >= 0xc00000 && a < 0xd00000) {
++        NvChan *c = &s->ch[(a - 0xc00000) >> 13];
++
++        switch (a & 0x1fff) {
++        case 0x40: return c->put;
++        case 0x44: return c->get;
++        case 0x48: return c->ref;
++        case 0x4c: return c->put >> 32;
++        case 0x58: return c->ib && c->deep ? c->top : c->get;
++        case 0x5c: return (c->ib && c->deep ? c->top : c->get) >> 32;
++        case 0x60: return c->get >> 32;
++        case 0x88: return c->ibget;
++        case 0x8c: return c->ibput;
++        }
++        return s->r[a / 4];
++    }
++    if (a >= 0x640000 && a < 0x645000 && (a & 0xfff) < 8) {
++        NvEvo *e = &s->ev[(a - 0x640000) >> 12];
++        return a & 4 ? e->get : e->put;
++    }
++    if (a >= 0x610210 && a < 0x610290 && (a & 0xf) == 0) {      /* state of the other display channels: idle, or off */
++        uint32_t c = s->r[a / 4];
++        return a < 0x610250 ? (c & 0x7fe0ffff) | (c & 1 ? c & 2 ? 0xb0000 : 0x80000 : 0) : (c & 0x7ffcffff) | (c & 1) << 16;
++    }
 +    switch (a) {
 +    case 0x000000:
 +        return 0x0ac080b1;
++    case 0x000a00:              /* the same chip ID in the newer layout: family a, member c, revision b1 */
++        return 0x0acb1000;
++    case 0x100e10:              /* where the borrowed system memory is, and how much (pages of 4 KB) */
++        return NV_STOLEN >> 12;
++    case 0x100e14:
++        return NV_VRAM >> 12;
++    case 0x100b04:              /* the display's read-ahead: room in all, and per head. The real numbers are not known: a guess */
++        return 0x00040200;
 +    case 0x009400:
 +        return t & 0xffffffe0;
 +    case 0x009410:
 +        return t >> 32;
++    case 0x000100:
++        return nv_intr(s);
++    case 0x002500:                              /* bit 1: off */
++        return (s->r[a / 4] & ~2u) | (~s->r[a / 4] & 1) << 1;
++    case 0x002504:                              /* stopped as soon as asked */
++        return (s->r[a / 4] & ~0x10u) | (s->r[a / 4] & 1) << 4;
++    case 0x400800:                              /* which graphics engine: the number that Apple's driver expects of this chip */
++        return 0x7d52f762;
++    case 0x614004:                              /* what exists: heads 0-1 (4 bits each), DAC 0 (bit 20), SOR 0-1 (bit 24) */
++        return 0x03100033;
++    case 0x61a000:                              /* DAC 0: RGB */
++        return 1;
++    case 0x61c000:                              /* SOR 0: DVI */
++        return 0x00000b00;
++    case 0x61c800:                              /* SOR 1: DVI and DisplayPort */
++        return 0x03000b00;
++    case 0x616100: case 0x616900:
++        return 1;
++    case 0x616104: case 0x616108: case 0x61610c: case 0x616904: case 0x616908: case 0x61690c:
++        return 0x0a000a00;                      /* widest line for the scaler; 2560 is my choice, not read from a real chip */
++    case 0x610000:                              /* display classes that it knows: 8870 (G94) */
++        return 0x140;
++    case 0x616340: case 0x616b40:               /* frames and the line in this one */
++        return s->frames << 16 | (t * 60 % 1000000000) * 838 / 1000000000;
 +    case 0x10020c:
 +        return NV_VRAM;
 +    case 0x00e104:
@@ -531,8 +3331,13 @@ index 0000000000..a2bc20633a
 +        return (s->r[a / 4] & ~0x1f0000u) | evo_state(s->r[a / 4]) << 16;
 +    case 0x6194a8:                              /* counts microseconds down to 0 */
 +        return (s->r[a / 4] & 0xffff0000) | (t >= s->delay ? 0 : MIN((s->delay - t) / 1000, 0xffff));
++    case 0x610030:
++        return (s->r[a / 4] & 0x80000000) | s->which;
 +    case 0x61000c:
 +        return s->r[a / 4] | 0x80000000;
++    }
++    if (a >= 0x610794 && a < 0x611480 && evo_mirror(s, a, &v)) {
++        return v;
 +    }
 +    return s->r[a / 4];
 +}
@@ -562,13 +3367,74 @@ index 0000000000..a2bc20633a
 +        }
 +        return;
 +    }
-+    if (b == 0x610024) {                        /* events: write 1 to clear */
++    if (b == 0x610024 || b == 0x610020 || b == 0x2100 || b == 0x9100 || b == 0x1100 || b == 0x400100) {     /* events: write 1 to clear */
 +        s->r[b / 4] &= ~(w & m);
++        nv_irq(s);
++        return;
++    }
++    if (b >= 0xc00000 && b < 0xd00000) {
++        int n = (b - 0xc00000) >> 13;
++        NvChan *c = &s->ch[n];
++
++        s->r[b / 4] = w;
++        if ((b & 0x1fff) == 0x40 && !c->ib) {
++            c->put = (c->put & ~0xffffffffULL) | w;
++            nv_chan_run(s, n);
++        } else if ((b & 0x1fff) == 0x8c && c->ib) {
++            c->ibput = w & (c->ibn - 1);
++            nv_chan_run(s, n);
++        }
++        return;
++    }
++    if (b >= 0x640000 && b < 0x645000 && (b & 0xfff) < 8) {
++        int n = (b - 0x640000) >> 12;
++
++        if (b & 4) {
++            s->ev[n].get = w;
++        } else {
++            s->ev[n].put = w & 0xffc;
++            if ((s->r[(0x610200 + n * 0x10) / 4] & 3) == 3) {
++                evo_run(s, n);
++            }
++        }
 +        return;
 +    }
 +    s->r[b / 4] = (s->r[b / 4] & ~m) | (w & m);
 +    v = s->r[b / 4];
++    if (b >= 0x1900 && b < 0x1980) {
++        nv_tile_set(s, (b & 0x1c) / 4);
++        return;
++    }
++    if (b >= 0x2600 && b < 0x2800) {
++        nv_chan_load(s, (b - 0x2600) / 4);
++        return;
++    }
++    if (b >= 0x610200 && b < 0x610250 && (b & 0xf) == 0) {
++        int n = (b - 0x610200) >> 4;
++
++        nv_note(s, "E channel %d control %08x push %08x\n", n, (uint32_t)v, s->r[b / 4 + 1]);
++        if ((v & 3) == 3) {
++            evo_run(s, n);
++        } else if (!(v & 1)) {
++            memset(&s->ev[n], 0, sizeof(s->ev[n]));
++        }
++    }
 +    switch (b) {
++    case 0x000140: case 0x001140: case 0x002140: case 0x009140: case 0x40013c: case 0x610028: case 0x61002c:
++        nv_irq(s);
++        break;
++    case 0x002504:
++        if (!(v & 1)) {
++            for (int i = 0; i < 128; i++) {
++                nv_chan_run(s, i);
++            }
++        }
++        break;
++    case 0x009420: {                            /* alarm: the low half of the time */
++        uint64_t t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        timer_mod(s->alarm, t + (uint32_t)(v - (uint32_t)t));
++        break;
++    }
 +    case 0x00e138 + DDC_PORT * 0x18:
 +        ddc_drive(s, v);
 +        break;
@@ -579,11 +3445,26 @@ index 0000000000..a2bc20633a
 +            s->r[b / 4 + 1] = 0x100;
 +        }
 +        break;
++    case 0x070000:                              /* flush writes: done */
++        s->r[b / 4] = 0;
++        break;
++    case 0x100c80:                              /* forget the page tables: done */
++        s->r[b / 4] &= ~1u;
++        nv_win_flush(s);
++        break;
++    case 0x001704: case 0x001708: case 0x00170c:
++        nv_win_flush(s);
++        break;
 +    case 0x6194a8:
 +        s->delay = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (v & 0xffff) * 1000ull;
 +        break;
 +    case 0x61000c:
 +        s->r[b / 4] &= ~0x40000000u;
++        break;
++    case 0x00130c:                              /* start the sequencer */
++        if (v & 1) {
++            nv_hwsq(s, s->r[0x1304 / 4] & 0xfff);
++        }
 +        break;
 +    case 0x610300:
 +        if (v & 0x80000000) {
@@ -602,8 +3483,15 @@ index 0000000000..a2bc20633a
 +                s->r[0x610024 / 4] |= 8 << s->super;
 +            } else {
 +                s->super = 0;
++                s->which = 0;
++                memcpy(s->old, s->arm, sizeof(s->old));
 +                s->r[0x610300 / 4] &= 0x7fffffff;
++                if ((s->r[0x610200 / 4] & 3) == 3) {
++                    evo_done(s, 0);
++                    evo_run(s, 0);
++                }
 +            }
++            nv_irq(s);
 +        }
 +        break;
 +    default:
@@ -633,27 +3521,97 @@ index 0000000000..a2bc20633a
 +    .read = nv_io_read, .write = nv_io_write, .endianness = DEVICE_LITTLE_ENDIAN,
 +};
 +
++/* The mouse pointer: a small picture that the display puts on top (core channel 880, 884, 89c; its place: channel 7 or 8) */
++static void nv_cursor(NvacState *s, int h, uint32_t w, uint32_t hh, uint32_t pitch)
++{
++    uint32_t *m = s->arm + 0x200 + h * 0x100, c = m[0x80 / 4], n = c >> 26 & 1 ? 64 : 32, pos = s->r[(0x647084 + h * 0x1000) / 4];
++    uint64_t obj = c >> 31 ? evo_handle(s, 0, m[0x9c / 4]) : 0;
++    uint64_t at = obj ? nv_dma(s, 0, obj, (uint64_t)m[0x84 / 4] << 8, NULL) : ~0ULL;
++    int x0 = (int16_t)pos - (int)(c >> 8 & 63), y0 = (int16_t)(pos >> 16) - (int)(c >> 16 & 63);
++
++    if (pos != s->curpos && s->log) {
++        s->curpos = pos;
++        nv_note(s, "C pointer %08x at %d, %d: picture %" PRIx64 "\n", c, x0, y0, at);
++    }
++    if (at < NV_STOLEN || at > NV_STOLEN + NV_VRAM - n * n * 4 || (c >> 24 & 3) != 1) {
++        return;
++    }
++    for (int y = 0; y < (int)n; y++) {
++        uint32_t *src = (uint32_t *)((uint8_t *)memory_region_get_ram_ptr(&s->vram) + (at - NV_STOLEN)) + y * n;
++
++        for (int x = 0; x < (int)n && y0 + y >= 0 && y0 + y < (int)hh; x++) {
++            uint32_t *d = (uint32_t *)(s->shadow + (size_t)(y0 + y) * pitch) + x0 + x, p = src[x], al = p >> 24, r = 0;
++            bool mul = (c >> 28 & 3) == 1;      /* the colours are multiplied by the cover already */
++
++            if (x0 + x < 0 || x0 + x >= (int)w) {
++                continue;
++            }
++            for (int i = 0; i < 24; i += 8) {
++                uint32_t f = p >> i & 255, b = *d >> i & 255;
++
++                r |= MIN(255, (mul ? f : f * al / 255) + b * (255 - al) / 255) << i;
++            }
++            *d = r;
++        }
++    }
++}
++
 +static bool nv_update(void *o)
 +{
 +    NvacState *s = o;
 +
++    nv_3d_sync(s);
 +    for (int h = 0; h < 2; h++) {
-+        uint32_t *m = s->arm + 0x200 + h * 0x100;
-+        uint32_t off = m[0x60 / 4] << 8, w = m[0x68 / 4] & 0x7fff, hh = m[0x68 / 4] >> 16 & 0x7fff;
-+        /* bit 20: plain lines, the pitch in bytes. Otherwise tiles, the pitch in 64-byte units; the driver draws through a BAR 1 window
-+         * that untiles (001900-001960), and this model keeps the plain lines that go through it. */
-+        uint32_t pitch = m[0x6c / 4] & 0x100000 ? m[0x6c / 4] & 0xfff00 : (m[0x6c / 4] >> 8 & 0xfff) * 64, fmt = m[0x70 / 4] >> 8 & 0xff;
++        uint32_t *m = s->arm + 0x200 + h * 0x100, *b = s->ev[1 + h].arm;
++        bool cur, page = b[0xc0 / 4] && b[0x808 / 4];        /* the base channel shows a page of its own */
++        uint32_t own[0x20];
++
++        if (page) {         /* the same fields, in other places */
++            memcpy(own, m, sizeof(own));
++            own[0x60 / 4] = b[0x800 / 4], own[0x68 / 4] = b[0x808 / 4], own[0x6c / 4] = b[0x80c / 4];
++            own[0x70 / 4] = b[0x810 / 4], own[0x74 / 4] = b[0xc0 / 4];
++            m = own;
++        }
++        uint32_t w = m[0x68 / 4] & 0x7fff, hh = m[0x68 / 4] >> 16 & 0x7fff, off;
++        /* bit 20: plain lines, the pitch in bytes. Otherwise tiles, the pitch in 64-byte units */
++        bool flat = m[0x6c / 4] >> 20 & 1;
++        uint32_t bh = 1u << (m[0x6c / 4] & 7), fmt = m[0x70 / 4] >> 8 & 0xff;
++        uint32_t pitch = flat ? m[0x6c / 4] & 0xfff00 : (m[0x6c / 4] >> 8 & 0xfff) * 64, size = pitch * (flat ? hh : ROUND_UP(hh, 4 * bh));
++        uint8_t *v = memory_region_get_ram_ptr(&s->vram);
++        uint64_t obj = evo_handle(s, page ? 1 + h : 0, m[0x74 / 4]), at = (uint64_t)m[0x60 / 4] << 8;
 +        pixman_format_code_t pf = fmt == 0xe8 ? PIXMAN_r5g6b5 : fmt == 0xe9 ? PIXMAN_x1r5g5b5 :
 +                                  fmt == 0xd5 ? PIXMAN_x8b8g8r8 : PIXMAN_x8r8g8b8;
 +
-+        if (w < 320 || hh < 200 || pitch < w * 2 || (uint64_t)off + (uint64_t)pitch * hh > NV_VRAM) {
++        if (w < 320 || hh < 200 || pitch < w * 2) {
 +            continue;
 +        }
-+        if (w != s->sw || hh != s->sh || off != s->soff || pitch != s->spitch || fmt != s->sfmt) {
-+            s->sw = w, s->sh = hh, s->soff = off, s->spitch = pitch, s->sfmt = fmt;
++        at = obj ? nv_dma(s, 0, obj, at, NULL) : NV_STOLEN + at;
++        if (at < NV_STOLEN || size > NV_VRAM || at > NV_STOLEN + NV_VRAM - size) {
++            continue;
++        }
++        off = at - NV_STOLEN;
++        flat |= nv_tile_at(s, off) != NULL;
++        cur = s->arm[(0x880 + h * 0x400) / 4] >> 31;
++        if (w != s->sw || hh != s->sh || off != s->soff || pitch != s->spitch || fmt != s->sfmt || flat != s->sflat || cur != s->scur) {
++            uint8_t *old = s->shadow;
++
++            s->sw = w, s->sh = hh, s->soff = off, s->spitch = pitch, s->sfmt = fmt, s->sflat = flat, s->scur = cur;
 +            nv_log(s, 'S', off, w << 16 | hh, 4);
-+            qemu_console_set_surface(s->con, qemu_create_displaysurface_from(w, hh, pf, pitch,
-+                                     (uint8_t *)memory_region_get_ram_ptr(&s->vram) + off));
++            s->shadow = flat && !cur ? NULL : g_malloc0(size);
++            qemu_console_set_surface(s->con, qemu_create_displaysurface_from(w, hh, pf, pitch, s->shadow ? s->shadow : v + off));
++            g_free(old);
++        }
++        if (s->shadow && flat) {
++            memcpy(s->shadow, v + off, size);
++        } else if (s->shadow) {
++            for (uint32_t y = 0; y < hh; y++) {
++                for (uint32_t x = 0; x < pitch; x += 64) {
++                    memcpy(s->shadow + (size_t)y * pitch + x, v + off + nv_tiled(pitch, bh, 1, 0, x, y), 64);
++                }
++            }
++        }
++        if (s->shadow && cur && pf == PIXMAN_x8r8g8b8) {
++            nv_cursor(s, h, w, hh, pitch);
 +        }
 +        qemu_console_update_full(s->con);
 +        break;
@@ -670,7 +3628,11 @@ index 0000000000..a2bc20633a
 +    memset(s->r, 0, NV_MMIO);
 +    memset(s->evo, 0, sizeof(s->evo));
 +    memset(s->arm, 0, sizeof(s->arm));
++    memset(s->old, 0, sizeof(s->old));
++    memset(s->ch, 0, sizeof(s->ch));
++    memset(s->ev, 0, sizeof(s->ev));
 +    s->super = 0;
++    timer_mod(s->vbl, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
 +    s->scl = s->sda = 1;
 +}
 +
@@ -680,14 +3642,29 @@ index 0000000000..a2bc20633a
 +    const char *e = getenv("MACEFI_NVTRACE");
 +
 +    s->r = g_malloc0(NV_MMIO);
++    s->vbl = timer_new_ns(QEMU_CLOCK_VIRTUAL, nv_vblank, s);
++    s->alarm = timer_new_ns(QEMU_CLOCK_VIRTUAL, nv_alarm, s);
 +    s->log = e ? fopen(e, "w") : NULL;
++    s->bt = getenv("MACEFI_NVBT") != NULL;
 +    memory_region_init_io(&s->mmio, OBJECT(s), &nv_ops, s, "nvac-mmio", NV_MMIO);
 +    memory_region_init_io(&s->io, OBJECT(s), &nv_io_ops, s, "nvac-io", 0x80);
 +    memory_region_init_ram(&s->vram, OBJECT(s), "nvac-vram", NV_VRAM, &error_fatal);
-+    memory_region_init_io(&s->bar3, OBJECT(s), &nv_io_ops, s, "nvac-bar3", 32 * MiB);
++    memory_region_init_iommu(&s->bar1, sizeof(s->bar1), TYPE_NVWIN, OBJECT(s), "nvac-bar1", NV_VRAM);
++    memory_region_init_iommu(&s->bar3, sizeof(s->bar3), TYPE_NVWIN, OBJECT(s), "nvac-bar3", 32 * MiB);
++    s->bar1.s = s->bar3.s = s;
++    s->bar1.reg = 0x1708;
++    s->bar3.reg = 0x170c;
++    memory_region_init_alias(&s->stolen, OBJECT(s), "nvac-stolen", &s->vram, 0, NV_VRAM);
++    memory_region_add_subregion_overlap(get_system_memory(), NV_STOLEN, &s->stolen, 1);
++    memory_region_init_ram(&s->spare, OBJECT(s), "nvac-spare", 0x4000, &error_fatal);
++    memory_region_add_subregion_overlap(get_system_memory(), NV_STOLEN - 0x4000, &s->spare, 1);
++    pci_set_long(d->config + 0xf4, NV_STOLEN >> 12);
++    pci_set_long(d->config + 0xf8, NV_VRAM >> 12);
++    pci_set_long(d->wmask + 0xf4, 0);
++    pci_set_long(d->wmask + 0xf8, 0);
 +    pci_register_bar(d, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
-+    pci_register_bar(d, 1, PCI_BASE_ADDRESS_MEM_TYPE_64 | PCI_BASE_ADDRESS_MEM_PREFETCH, &s->vram);
-+    pci_register_bar(d, 3, PCI_BASE_ADDRESS_MEM_TYPE_64 | PCI_BASE_ADDRESS_MEM_PREFETCH, &s->bar3);
++    pci_register_bar(d, 1, PCI_BASE_ADDRESS_MEM_TYPE_64 | PCI_BASE_ADDRESS_MEM_PREFETCH, MEMORY_REGION(&s->bar1));
++    pci_register_bar(d, 3, PCI_BASE_ADDRESS_MEM_TYPE_64 | PCI_BASE_ADDRESS_MEM_PREFETCH, MEMORY_REGION(&s->bar3));
 +    pci_register_bar(d, 5, PCI_BASE_ADDRESS_SPACE_IO, &s->io);
 +    I2CBus *bus = i2c_init_bus(DEVICE(s), "nvac.ddc");
 +    bitbang_i2c_init(&s->bb, bus);
@@ -734,9 +3711,1246 @@ index 0000000000..a2bc20633a
 +
 +static void nv_register(void)
 +{
++    type_register_static(&nv_win_info);
 +    type_register_static(&nv_info);
 +}
 +type_init(nv_register)
+diff --git a/hw/display/nv_sh.c b/hw/display/nv_sh.c
+new file mode 100644
+index 0000000000..fd5c8cb183
+--- /dev/null
++++ b/hw/display/nv_sh.c
+@@ -0,0 +1,1191 @@
++/*
++ * GeForce 9400M (Tesla) shader programs to GLSL 4.10.
++ * The instruction format is as documented by the envytools project. Copyright (c) 2026 the authors; GPL v2 or later.
++ *
++ * Registers hold 32-bit patterns (uint). A condition register holds which of "less 1, equal 2, greater 4, unordered 8" its value is, so
++ * that the test field of an instruction is a mask for it.
++ */
++#ifdef NV_SH_TEST
++#include <stdint.h>
++#include <stdbool.h>
++#include <string.h>
++#include <glib.h>
++#else
++#include "qemu/osdep.h"
++#endif
++#include "nv_sh.h"
++
++#define BITS(v, at, n) (((v) >> (at)) & ((1u << (n)) - 1))
++
++typedef struct Sh {
++    const uint32_t *code;
++    int n;
++    uint32_t at;
++    const NvShIn *in;
++    NvShOut *out;
++    GString *b;
++    uint8_t leader[8192];
++    int block[8192];
++    uint32_t w0, w1;
++    bool lng, imm;
++    char s[8][160];                     /* operands; taken in turn */
++    int si;
++} Sh;
++
++static char *buf(Sh *h)
++{
++    h->si = (h->si + 1) & 7;
++    return h->s[h->si];
++}
++
++static void bad(Sh *h, const char *why)
++{
++    if (!h->out->bad++) {
++        snprintf(h->out->why, sizeof(h->out->why), "%s: %08x %08x", why, h->w0, h->w1);
++    }
++}
++
++/* ---- length ---- */
++static bool is_long(uint32_t w0)
++{
++    return w0 & 1;
++}
++
++static int target(uint32_t w0, uint32_t w1)     /* of a branch, from the start of the code area, in bytes */
++{
++    return (w0 >> 11 & 0xffff) << 2 | (w1 >> 14 & 0x3f) << 18;
++}
++
++int nv_sh_length(uint32_t (*get)(void *, uint32_t), void *o, uint32_t at, uint32_t *code, int max)
++{
++    int n = 0, far = 0;
++
++    while (n + 2 <= max) {
++        uint32_t w0 = get(o, n * 4), w1 = 0;
++
++        code[n++] = w0;
++        if (!is_long(w0)) {
++            continue;
++        }
++        w1 = code[n] = get(o, n * 4);
++        n++;
++        if ((w0 & 3) == 3) {
++            uint32_t op = w0 >> 28;
++
++            if (op == 1 || op == 2 || op == 4 || op == 10) {
++                int t = (target(w0, w1) - (int)at) / 4;
++
++                far = MAX(far, t < max ? t : 0);
++            }
++            if ((op == 1 || op == 3) && BITS(w1, 7, 5) == 15 && n > far) {
++                return n;
++            }
++        } else if ((w1 & 3) == 1 && BITS(w1, 7, 5) == 15 && n > far) {
++            return n;
++        }
++    }
++    return n;
++}
++
++/* ---- operands ---- */
++static char *reg(Sh *h, int r)
++{
++    char *s = buf(h);
++
++    snprintf(s, 160, "r%d", r);
++    return s;
++}
++
++static char *half(Sh *h, int r)                 /* as an unsigned 16-bit number */
++{
++    char *s = buf(h);
++
++    snprintf(s, 160, r & 1 ? "(r%d >> 16)" : "(r%d & 0xffffu)", r >> 1);
++    return s;
++}
++
++static char *areg(Sh *h, int a)
++{
++    char *s = buf(h);
++
++    if (a) {
++        snprintf(s, 160, "a%d", a);
++    } else {
++        strcpy(s, "0u");
++    }
++    return s;
++}
++
++static char *cbuf(Sh *h, int idx, uint32_t off, int a, int size)        /* size in bytes */
++{
++    char *s = buf(h), w[120];
++
++    h->out->cb |= 1u << idx;
++    if (a) {
++        h->out->cbn[idx] = ~0u;
++        snprintf(w, sizeof(w), "C%d((%uu + a%d) >> 2)", idx, off, a);
++    } else {
++        h->out->cbn[idx] = MAX(h->out->cbn[idx], (off & ~15u) + 16);
++        snprintf(w, sizeof(w), "c%d[%u].%c", idx, off >> 4, "xyzw"[off >> 2 & 3]);
++    }
++    if (size == 4) {
++        snprintf(s, 160, "%s", w);
++    } else if (a) {
++        snprintf(s, 160, "(%s >> (((%uu + a%d) & 3u) << 3) & %s)", w, off, a, size == 2 ? "0xffffu" : "0xffu");
++    } else {
++        snprintf(s, 160, "(%s >> %u & %s)", w, (off & 3) * 8, size == 2 ? "0xffffu" : "0xffu");
++    }
++    return s;
++}
++
++static char *attr(Sh *h, int i)
++{
++    char *s = buf(h);
++    int a = i < 80 ? h->in->attr[i] : 0xff;
++
++    if (h->in->frag) {
++        bad(h, "attribute in a fragment program");
++    }
++    if (a == 0xf0) {
++        strcpy(s, "uint(gl_VertexID)");
++    } else if (a == 0xf1) {
++        strcpy(s, "uint(gl_InstanceID)");
++    } else if (a < 64) {
++        snprintf(s, 160, "at%d.%c", a >> 2, "xyzw"[a & 3]);
++    } else {
++        strcpy(s, "0u");
++    }
++    return s;
++}
++
++static char *src1(Sh *h, bool w)                /* w: 32 bits */
++{
++    uint32_t w0 = h->w0;
++    bool mem = h->lng && !h->imm ? h->w1 >> 21 & 1 : w0 >> 24 & 1;
++
++    if (mem) {
++        if (!w) {
++            bad(h, "16-bit attribute");
++        }
++        return attr(h, h->lng && !h->imm ? BITS(w0, 9, 7) : BITS(w0, 9, 6));
++    }
++    if (h->lng && !h->imm) {
++        return w ? reg(h, BITS(w0, 9, 7)) : half(h, BITS(w0, 9, 7));
++    }
++    return w ? reg(h, BITS(w0, 9, 6)) : half(h, BITS(w0, 9, 6));
++}
++
++static int larg(Sh *h)
++{
++    return BITS(h->w0, 26, 2) | BITS(h->w1, 2, 1) << 2;
++}
++
++static char *src2(Sh *h, bool w)
++{
++    uint32_t w0 = h->w0;
++
++    if (h->imm) {
++        char *s = buf(h);
++        uint32_t v = BITS(w0, 16, 6) | BITS(h->w1, 2, 26) << 6;
++
++        snprintf(s, 160, "0x%xu", w ? v : v & 0xffff);
++        return s;
++    }
++    if ((w0 & 0x01800000) == 0x00800000) {
++        if (w0 & 0x02000000) {
++            bad(h, "counting constant address");
++        }
++        if (h->lng) {
++            return cbuf(h, BITS(h->w1, 22, 4), BITS(w0, 16, 7) << (w ? 2 : 1), larg(h), w ? 4 : 2);
++        }
++        return cbuf(h, BITS(w0, 21, 1), BITS(w0, 16, 5) << (w ? 2 : 1), BITS(w0, 26, 2), w ? 4 : 2);
++    }
++    if (h->lng) {
++        return w ? reg(h, BITS(w0, 16, 7)) : half(h, BITS(w0, 16, 7));
++    }
++    return w ? reg(h, BITS(w0, 16, 6)) : half(h, BITS(w0, 16, 6));
++}
++
++static char *src3(Sh *h, bool w)                /* long form only */
++{
++    if ((h->w0 & 0x01800000) == 0x01000000) {
++        if (h->w0 & 0x02000000) {
++            bad(h, "counting constant address");
++        }
++        return cbuf(h, BITS(h->w1, 22, 4), BITS(h->w1, 14, 7) << (w ? 2 : 1), larg(h), w ? 4 : 2);
++    }
++    return w ? reg(h, BITS(h->w1, 14, 7)) : half(h, BITS(h->w1, 14, 7));
++}
++
++static char *fl(Sh *h, const char *v, bool neg, bool abs)       /* as a float */
++{
++    char *s = buf(h);
++
++    snprintf(s, 160, "%s%s%s%s", neg ? "-" : "", abs ? "abs(F(" : "F(", v, abs ? "))" : ")");
++    return s;
++}
++
++/* ---- results ---- */
++static void dst32(Sh *h, const char *f, ...) G_GNUC_PRINTF(2, 3);
++
++static int dreg(Sh *h)
++{
++    return h->lng && !h->imm ? BITS(h->w0, 2, 7) : BITS(h->w0, 2, 6);
++}
++
++static void flags(Sh *h, const char *how)       /* how: LF float, LI integer */
++{
++    if (h->lng && !h->imm && (h->w1 >> 6 & 1)) {
++        g_string_append_printf(h->b, " p%d = %s(t);", BITS(h->w1, 4, 2), how);
++    }
++}
++
++static void put(Sh *h)                          /* the result is in t */
++{
++    if (h->lng && !h->imm && (h->w1 >> 3 & 1)) {
++        if (BITS(h->w0, 2, 7) != 0x7f) {
++            g_string_append_printf(h->b, " o%d = t;", BITS(h->w0, 2, 7));
++        }
++    } else {
++        g_string_append_printf(h->b, " r%d = t;", dreg(h));
++    }
++}
++
++static void put16(Sh *h)
++{
++    int d = dreg(h);
++
++    if (h->lng && !h->imm && (h->w1 >> 3 & 1)) {
++        if (d != 0x7f) {
++            bad(h, "16-bit output");
++        }
++        return;
++    }
++    g_string_append_printf(h->b, d & 1 ? " r%d = (r%d & 0xffffu) | t << 16;" : " r%d = (r%d & 0xffff0000u) | (t & 0xffffu);", d >> 1, d >> 1);
++}
++
++static void dst32(Sh *h, const char *f, ...)
++{
++    va_list v;
++
++    g_string_append(h->b, "t = ");
++    va_start(v, f);
++    g_string_append_vprintf(h->b, f, v);
++    va_end(v);
++    g_string_append(h->b, ";");
++    put(h);
++}
++
++static void dstf(Sh *h, bool sat, const char *f)
++{
++    dst32(h, sat ? "U(clamp(%s, 0.0, 1.0))" : "U(%s)", f);
++    flags(h, "LF");
++}
++
++/* ---- instructions ---- */
++static char *sx(Sh *h, const char *v, int bits, bool sign)
++{
++    char *s = buf(h);
++
++    if (sign) {
++        snprintf(s, 160, "bitfieldExtract(int(%s), 0, %d)", v, bits);
++    } else {
++        snprintf(s, 160, "int(%s & 0x%xu)", v, bits == 24 ? 0xffffff : 0xffff);
++    }
++    return s;
++}
++
++static void interp(Sh *h, int v, int mode, int by)              /* mode 1: flat; by: register to multiply by, -1 none */
++{
++    const NvShIn *in = h->in;
++    char e[120];
++    int first = 0;
++
++    if (!in->frag) {
++        bad(h, "interpolation in a vertex program");
++        return;
++    }
++    for (int i = 0; i < 4; i++) {
++        if (in->umask >> i & 1) {
++            if (first++ == v) {
++                snprintf(e, sizeof(e), "gl_FragCoord.%c", "xyzw"[i]);
++                goto have;
++            }
++        }
++    }
++    v -= first;
++    if (v >= in->count && v >= in->smooth) {
++        snprintf(e, sizeof(e), "0.0");
++    } else if (v >= in->smooth) {
++        snprintf(e, sizeof(e), "vf%d.%c", v >> 2, "xyzw"[v & 3]);
++    } else if (in->linear[v >> 5 & 3] >> (v & 31) & 1) {
++        snprintf(e, sizeof(e), "vl%d.%c", v >> 2, "xyzw"[v & 3]);
++    } else if (mode) {
++        snprintf(e, sizeof(e), "vs%d.%c", v >> 2, "xyzw"[v & 3]);
++    } else {
++        snprintf(e, sizeof(e), "(vs%d.%c * gl_FragCoord.w)", v >> 2, "xyzw"[v & 3]);
++    }
++have:
++    if (by >= 0) {
++        dst32(h, "U(%s * F(r%d))", e, by);
++    } else {
++        dst32(h, "U(%s)", e);
++    }
++}
++
++static void tex(Sh *h)
++{
++    uint32_t w0 = h->w0, w1 = h->w1;
++    int t = BITS(w0, 9, 8), sm = BITS(w0, 17, 5), n = BITS(w0, 22, 2) + 1, d = dreg(h), sub = h->lng ? w1 >> 29 : 0, u;
++    int mask = h->lng ? BITS(w0, 25, 2) | BITS(w1, 14, 2) << 2 : 15, ty, k, r;
++    bool fetch = w0 >> 24 & 1;
++    char c[4][12], co[200], of[80] = "";
++
++    if (t >= 32) {
++        bad(h, "texture number");
++        t = 0;
++    }
++    ty = h->in->tex[t];
++    for (u = 0; u < h->out->units && (h->out->t[u] != t || h->out->s[u] != sm); u++) {
++    }
++    if (u == 16) {
++        bad(h, "too many samplers");
++        return;
++    }
++    if (u == h->out->units) {
++        h->out->t[u] = t, h->out->s[u] = sm, h->out->units++;
++    }
++    for (int i = 0; i < 4; i++) {
++        snprintf(c[i], 12, "F(r%d)", d + MIN(i, n - 1));
++    }
++    if (sub == 3) {
++        if (w1 & 0x000f0000) {
++            bad(h, "texture query");
++        }
++        g_string_append_printf(h->b, "{ ivec2 z = textureSize(s%d, int(r%d)).xy; q = uvec4(z, 1, 1); }", u, d);
++        goto out;
++    }
++    if (sub > 2) {
++        bad(h, "kind of texture read");
++        return;
++    }
++    if (fetch) {
++        if (ty == NV_T_2D) {
++            g_string_append_printf(h->b, "q = U(texelFetch(s%d, ivec2(r%d, ", u, d);
++            g_string_append_printf(h->b, n > 1 ? "r%d), 0));" : "0 * r%d), 0));", d + (n > 1));
++        } else {
++            g_string_append_printf(h->b, "q = U(texelFetch(s%d, ivec3(r%d, r%d, r%d), 0));", u, d, d + 1, d + 2);
++        }
++        if (ty != NV_T_2D) {
++            bad(h, "reading texels of this texture");
++        }
++        goto out;
++    }
++    k = ty == NV_T_2D || ty == NV_T_2DS ? 2 : 3;
++    if (k == 2) {
++        snprintf(co, sizeof(co), "vec2(%s, %s) * ts[%d].xy", c[0], n > 1 ? c[1] : "0.0", u);
++    } else if (ty == NV_T_2DA) {
++        snprintf(co, sizeof(co), "vec3(vec2(%s, %s) * ts[%d].xy, float(r%d))", c[0], c[1], u, d + 2);
++    } else {
++        snprintf(co, sizeof(co), "vec3(%s, %s, %s)", c[0], c[1], c[2]);
++    }
++    if (h->lng && (w1 & 0x0fff0000) && !(w0 >> 27 & 1) && k == 2) {
++        snprintf(of, sizeof(of), ", ivec2(%d, %d)", (int32_t)(w1 << 4) >> 28, (int32_t)(w1 << 8) >> 28);
++    }
++    if (ty == NV_T_2DS) {
++        g_string_append_printf(h->b, "q = uvec4(U(texture(s%d, vec3(%s, %s))));", u, co, c[2]);
++    } else if (sub == 2 || !h->in->frag) {
++        g_string_append_printf(h->b, "q = U(textureLod%s(s%d, %s, %s%s));", *of ? "Offset" : "", u, co, sub == 2 ? c[n - 1] : "0.0", of);
++    } else if (sub == 1) {
++        g_string_append_printf(h->b, "q = U(texture%s(s%d, %s%s, %s));", *of ? "Offset" : "", u, co, of, c[n - 1]);
++    } else {
++        g_string_append_printf(h->b, "q = U(texture%s(s%d, %s%s));", *of ? "Offset" : "", u, co, of);
++    }
++out:
++    r = d;
++    for (int i = 0; i < 4; i++) {
++        if (mask >> i & 1) {
++            g_string_append_printf(h->b, " r%d = q.%c;", r++, "xyzw"[i]);
++        }
++    }
++}
++
++static void add_int(Sh *h, int op, bool w, bool sat, const char *a, const char *b, int cond)
++{
++    if (op == 3) {
++        dst32(h, "%s + %s + k%d", a, b, cond);
++    } else if (w) {
++        char *f = buf(h);
++
++        snprintf(f, 160, "%s", op == 0 ? "uaddCarry(x, y, k)" : op == 1 ? "x - y" : "y - x");
++        g_string_append_printf(h->b, "{ uint x = %s, y = %s, k = 0u; t = %s;", a, b, f);
++        if (op) {
++            g_string_append_printf(h->b, " k = uint(%s);", op == 1 ? "x >= y" : "y >= x");
++        }
++        if (h->lng && !h->imm && (h->w1 >> 6 & 1)) {
++            g_string_append_printf(h->b, " k%d = k;", BITS(h->w1, 4, 2));
++        }
++        if (sat) {
++            g_string_append(h->b, " t = (((x ^ t) & (y ^ t)) >> 31) != 0u ? ((x >> 31) != 0u ? 0x80000000u : 0x7fffffffu) : t;");
++            if (op) {
++                bad(h, "limited subtraction");
++            }
++        }
++        g_string_append(h->b, " }");
++        put(h);
++    } else {
++        g_string_append_printf(h->b, "t = (%s %s %s) & 0xffffu;", op == 2 ? b : a, op ? "-" : "+", op == 2 ? a : b);
++        if (sat) {
++            bad(h, "limited 16-bit sum");
++        }
++        put16(h);
++        g_string_append(h->b, " t = uint(bitfieldExtract(int(t), 0, 16));");
++    }
++    flags(h, "LI");
++}
++
++static const char *const cmp16[16] = {
++    "false", "%s < %s", "%s == %s", "%s <= %s", "%s > %s", "lg", "%s >= %s", "o", "u", "lu", "eu", "leu", "gu", "%s != %s", "geu", "true"
++};
++
++static char *compare(Sh *h, int c, const char *a, const char *b, bool f)
++{
++    char *s = buf(h);
++    static const char *const neg[16] = { [8] = "o", [9] = ">=", [10] = "lg", [11] = ">", [12] = "<=", [13] = "==", [14] = "<" };
++
++    if (!f) {
++        c &= 7;
++        c = c == 5 ? 13 : c == 7 ? 15 : c;
++    }
++    if (c == 0 || c == 15) {
++        strcpy(s, cmp16[c]);
++    } else if (c == 5) {
++        snprintf(s, 160, "(%s < %s || %s > %s)", a, b, a, b);
++    } else if (c == 7) {
++        snprintf(s, 160, "!(isnan(%s) || isnan(%s))", a, b);
++    } else if (c == 8) {
++        snprintf(s, 160, "(isnan(%s) || isnan(%s))", a, b);
++    } else if (c == 10) {
++        snprintf(s, 160, "!(%s < %s || %s > %s)", a, b, a, b);
++    } else if (c > 8 && c != 13) {
++        snprintf(s, 160, "!(%s %s %s)", a, neg[c], b);
++    } else {
++        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wformat-nonliteral"
++        snprintf(s, 160, cmp16[c], a, b);
++#pragma GCC diagnostic pop
++        G_GNUC_END_IGNORE_DEPRECATIONS
++    }
++    return s;
++}
++
++static void cvt(Sh *h)
++{
++    uint32_t w1 = h->w1;
++    bool neg = w1 >> 29 & 1, abs = w1 >> 20 & 1, sat = w1 >> 19 & 1, big = w1 >> 26 & 1;
++    int kind = w1 >> 30, rnd = BITS(w1, 17, 2);
++    static const char *const round[4] = { "roundEven", "floor", "ceil", "trunc" };
++    char *e = buf(h), *s;
++
++    if (w1 >> 22 & 1) {
++        bad(h, "64-bit conversion");
++        return;
++    }
++    if (kind >= 2) {                            /* from float */
++        if (w1 >> 14 & 1) {
++            s = fl(h, src1(h, true), neg, abs);
++        } else {
++            char *v = buf(h);
++
++            snprintf(v, 160, "unpackHalf2x16(%s).x", src1(h, false));
++            s = buf(h);
++            snprintf(s, 160, "%s%s%s%s", neg ? "-" : "", abs ? "abs(" : "(", v, ")");
++        }
++        if (kind == 3) {
++            if (w1 >> 27 & 1) {
++                snprintf(e, 160, "%s(%s)", round[rnd], s);
++                s = e;
++            }
++            if (sat) {
++                char *v = buf(h);
++
++                snprintf(v, 160, "clamp(%s, 0.0, 1.0)", s);
++                s = v;
++            }
++            if (big) {
++                dst32(h, "U(%s)", s);
++                flags(h, "LF");
++            } else {
++                g_string_append_printf(h->b, "t = packHalf2x16(vec2(%s, 0.0));", s);
++                put16(h);
++                g_string_append(h->b, " t = U(unpackHalf2x16(t).x);");
++                flags(h, "LF");
++            }
++            return;
++        }
++        if (w1 >> 27 & 1) {
++            snprintf(e, 160, big ? "uint(int(%s(%s)))" : "uint(clamp(int(%s(%s)), -32768, 32767))", round[rnd], s);
++        } else {
++            snprintf(e, 160, big ? "uint(max(%s(%s), 0.0))" : "min(uint(max(%s(%s), 0.0)), 0xffffu)", round[rnd], s);
++        }
++        if (big) {
++            dst32(h, "%s", e);
++        } else {
++            g_string_append_printf(h->b, "t = %s;", e);
++            put16(h);
++        }
++        flags(h, "LI");
++        return;
++    }
++    {                                           /* from integer */
++        int ty = BITS(w1, 14, 3);
++        bool sign = ty & 4, w = (ty & 3) == 1;
++        char *v = (ty & 3) == 3 ? reg(h, BITS(h->w0, 9, 7)) : src1(h, w), *i = buf(h);
++
++        if (w) {
++            snprintf(i, 160, "int(%s)", v);
++        } else if (ty & 2) {
++            snprintf(i, 160, sign ? "bitfieldExtract(int(%s), 0, 8)" : "int(%s & 0xffu)", v);
++        } else {
++            snprintf(i, 160, sign ? "bitfieldExtract(int(%s), 0, 16)" : "int(%s & 0xffffu)", v);
++        }
++        if (kind == 1) {
++            if (w && !sign) {
++                snprintf(e, 160, "%sfloat(%s)", neg ? "-" : "", v);
++            } else {
++                snprintf(e, 160, "%s%s(float(%s))", neg ? "-" : "", abs ? "abs" : "", i);
++            }
++            if (big) {
++                dstf(h, sat, e);
++            } else {
++                g_string_append_printf(h->b, "t = packHalf2x16(vec2(%s, 0.0));", e);
++                put16(h);
++            }
++            return;
++        }
++        if (abs) {
++            snprintf(e, 160, "%sabs(%s)", neg ? "-" : "", i);
++        } else {
++            snprintf(e, 160, "%s%s", neg ? "-" : "", i);
++        }
++        if (w1 >> 19 & 1) {
++            g_string_append_printf(h->b, w1 >> 27 & 1 ? "t = uint(clamp(%s, -128, 127));" : "t = uint(clamp(%s, 0, 255));", e);
++        } else if (!big) {
++            g_string_append_printf(h->b, w1 >> 27 & 1 ? "t = uint(clamp(%s, -32768, 32767));" : "t = uint(clamp(%s, 0, 65535));", e);
++        } else {
++            g_string_append_printf(h->b, "t = uint(%s);", e);
++        }
++        if (big) {
++            put(h);
++        } else {
++            put16(h);
++        }
++        flags(h, "LI");
++    }
++}
++
++static void mad_int(Sh *h, int kind, int op, char *c, int cond)         /* c: what is added */
++{
++    bool w = kind >= 3, sign = kind == 1 || kind == 2 || kind == 4 || kind == 5 || kind >= 7;
++    char *a = sx(h, src1(h, w), w ? 24 : 16, sign), *b = sx(h, src2(h, w), w ? 24 : 16, sign);
++
++    if (kind >= 6) {
++        g_string_append_printf(h->b, "{ int lo, hi; imulExtended(%s, %s, hi, lo); t = uint(hi) << 16 | uint(lo) >> 16; }", a, b);
++    } else {
++        g_string_append_printf(h->b, "t = uint(%s * %s);", a, b);
++    }
++    if (kind == 2 || kind == 5 || kind == 8) {
++        bad(h, "limited integer multiply-add");
++    }
++    if (c) {
++        g_string_append_printf(h->b, op == 0 ? " t = t + %s;" : op == 1 ? " t = t - %s;" : op == 2 ? " t = %s - t;" : " t = t + %s + k%d;", c, cond);
++    }
++    put(h);
++    flags(h, "LI");
++}
++
++static void one(Sh *h)
++{
++    uint32_t w0 = h->w0, w1 = h->w1;
++    int op = w0 >> 28, sub = h->lng ? w1 >> 29 : 0;
++    bool l = h->lng && !h->imm;
++
++    switch (op) {
++    case 0:
++        if (!l) {
++            bad(h, "instruction");
++            break;
++        }
++        switch (sub) {
++        case 0:
++            if ((w1 & 0x04200000) == 0x04200000) {
++                if (larg(h)) {
++                    bad(h, "attribute by number");
++                }
++                dst32(h, "%s", attr(h, BITS(w0, 9, 7)));
++            } else {
++                bad(h, "instruction");
++            }
++            break;
++        case 1:
++            dst32(h, "(p%d == 2u ? 1u : p%d == 1u ? 2u : p%d == 8u ? 3u : 0u)", BITS(w1, 12, 2), BITS(w1, 12, 2), BITS(w1, 12, 2));
++            break;
++        case 2:
++            dst32(h, "%s", areg(h, larg(h)));
++            break;
++        case 3:
++            dst32(h, "0u");
++            break;
++        case 5:
++            g_string_append_printf(h->b, "{ uint v = %s & 3u; p%d = v == 0u ? 4u : v == 1u ? 2u : v == 2u ? 1u : 8u; }", reg(h, BITS(w0, 9, 7)), BITS(w1, 4, 2));
++            break;
++        case 6:
++            g_string_append_printf(h->b, "a%d = (%s << %d) & 0xffffu;", BITS(w0, 2, 3), src1(h, true), BITS(w0, 16, 4));
++            break;
++        default:
++            bad(h, "instruction");
++        }
++        break;
++    case 1:
++        if (h->imm) {
++            if (w0 >> 15 & 1) {
++                g_string_append_printf(h->b, "r%d = %s;", BITS(w0, 2, 7), src2(h, true));
++            } else {
++                int d = BITS(w0, 2, 7);
++
++                g_string_append_printf(h->b, d & 1 ? "r%d = (r%d & 0xffffu) | %s << 16;" : "r%d = (r%d & 0xffff0000u) | %s;", d >> 1, d >> 1, src2(h, false));
++            }
++        } else if (l && sub == 1) {             /* from a constant buffer, far */
++            int ty = BITS(w1, 14, 2), i = BITS(w1, 22, 4);
++            char *v;
++
++            if (w0 >> 25 & 1) {
++                bad(h, "counting constant address");
++            }
++            if (ty == 3) {
++                v = cbuf(h, i, BITS(w0, 9, 14) << 2, larg(h), 4);
++            } else if (ty) {
++                v = cbuf(h, i, BITS(w0, 9, 15) << 1, larg(h), 2);
++            } else {
++                v = cbuf(h, i, BITS(w0, 9, 16), larg(h), 1);
++            }
++            if (ty == 2) {
++                g_string_append_printf(h->b, "t = uint(bitfieldExtract(int(%s), 0, 16));", v);
++            } else {
++                g_string_append_printf(h->b, "t = %s;", v);
++            }
++            if (w1 >> 26 & 1) {
++                put(h);
++            } else {
++                put16(h);
++            }
++        } else if (sub) {
++            bad(h, "instruction");
++        } else if (l ? w1 >> 26 & 1 : w0 >> 15 & 1) {
++            dst32(h, "%s", src1(h, true));
++        } else {
++            g_string_append_printf(h->b, "t = %s;", src1(h, false));
++            put16(h);
++        }
++        break;
++    case 2: case 3: {
++        int k = (w0 >> 28 & 1) << 1 | (w0 >> 22 & 1);
++
++        if (l && sub && op == 3) {
++            bool w = w1 >> 26 & 1, sign = w1 >> 27 & 1;
++            char *a, *b, *x = buf(h), *y = buf(h), *e;
++
++            if (sub == 6 || sub == 7) {         /* shifts */
++                char *c = buf(h);
++
++                a = src1(h, w);
++                if (w1 >> 20 & 1) {
++                    snprintf(c, 160, "%uu", BITS(w0, 16, 7));
++                } else {
++                    snprintf(c, 160, "%s", src2(h, w));
++                }
++                if (sub == 6) {
++                    g_string_append_printf(h->b, "{ uint n = %s; t = n > 31u ? 0u : %s << n; }", c, a);
++                } else if (sign) {
++                    g_string_append_printf(h->b, "{ uint n = min(%s, 31u); t = uint(%s >> n); }", c, w ? (snprintf(x, 160, "int(%s)", a), x) : sx(h, a, 16, true));
++                } else {
++                    g_string_append_printf(h->b, "{ uint n = %s; t = n > 31u ? 0u : %s >> n; }", c, a);
++                }
++            } else {
++                a = src1(h, w), b = src2(h, w);
++                if (w) {
++                    snprintf(x, 160, sign ? "int(%s)" : "%s", a), snprintf(y, 160, sign ? "int(%s)" : "%s", b);
++                } else {
++                    snprintf(x, 160, "%s", sx(h, a, 16, sign)), snprintf(y, 160, "%s", sx(h, b, 16, sign));
++                }
++                if (sub == 3) {
++                    e = compare(h, BITS(w1, 14, 3), x, y, false);
++                    g_string_append_printf(h->b, "t = (%s) ? 0xffffffffu : 0u;", e);
++                } else if (sub == 4 || sub == 5) {
++                    g_string_append_printf(h->b, "t = uint(%s(%s, %s));", sub == 4 ? "max" : "min", x, y);
++                } else {
++                    bad(h, "instruction");
++                }
++            }
++            if (w) {
++                put(h);
++            } else {
++                put16(h);
++            }
++            flags(h, "LI");
++        } else if (l && sub) {
++            bad(h, "instruction");
++        } else {
++            bool w = l ? w1 >> 26 & 1 : w0 >> 15 & 1;
++
++            add_int(h, k == 1 ? 1 : k, w, l ? w1 >> 27 & 1 : w0 >> 8 & 1, src1(h, w), l ? src3(h, w) : src2(h, w), l ? BITS(w1, 12, 2) : 0);
++        }
++        break;
++    }
++    case 4:
++        if (l) {
++            if (w1 >> 16 & 1) {
++                mad_int(h, (w1 >> 14 & 1) ? (w1 >> 15 & 1 ? 7 : 6) : (w1 >> 15 & 1 ? 4 : 3), 0, NULL, 0);
++            } else {
++                char *a = sx(h, src1(h, false), 16, w1 >> 15 & 1), *b = sx(h, src2(h, false), 16, w1 >> 14 & 1);
++
++                dst32(h, "uint(%s * %s)", a, b);
++                flags(h, "LI");
++            }
++        } else if (w0 >> 22 & 1) {
++            mad_int(h, (w0 >> 8 & 1) ? (w0 >> 15 & 1 ? 7 : 6) : (w0 >> 15 & 1 ? 4 : 3), 0, NULL, 0);
++        } else {
++            char *a = sx(h, src1(h, false), 16, w0 >> 15 & 1), *b = sx(h, src2(h, false), 16, w0 >> 8 & 1);
++
++            dst32(h, "uint(%s * %s)", a, b);
++        }
++        break;
++    case 5:
++        bad(h, "sum of differences");
++        break;
++    case 6: case 7:
++        if (l) {
++            mad_int(h, op == 7 ? 8 : sub, BITS(w1, 26, 2), src3(h, true), BITS(w1, 12, 2));
++        } else {
++            int k = (w0 >> 28 & 1) << 1 | (w0 >> 22 & 1), t = (w0 >> 15 & 1) << 1 | (w0 >> 8 & 1);
++
++            mad_int(h, t, k, reg(h, BITS(w0, 2, 6)), 0);
++        }
++        break;
++    case 8:
++        if (l) {
++            if (BITS(w0, 26, 2) || (w1 & 4)) {
++                bad(h, "interpolation by number");
++            }
++            interp(h, BITS(w0, 16, 8), w1 >> 18 & 1, w1 >> 17 & 1 ? BITS(w0, 9, 7) : -1);
++        } else {
++            interp(h, BITS(w0, 16, 8), w0 >> 8 & 1, w0 >> 25 & 1 ? BITS(w0, 9, 6) : -1);
++        }
++        break;
++    case 9: {
++        bool neg = l ? w1 >> 26 & 1 : w0 >> 22 & 1, abs = l ? w1 >> 20 & 1 : w0 >> 15 & 1;
++        char *a = fl(h, reg(h, l ? BITS(w0, 9, 7) : BITS(w0, 9, 6)), sub < 4 && neg, sub < 4 && abs);
++
++        switch (sub) {
++        case 0: dst32(h, "U(1.0 / %s)", a); break;
++        case 2: dst32(h, "U(inversesqrt(%s))", a); break;
++        case 3: dst32(h, "U(log2(%s))", a); break;
++        case 4: dst32(h, "U(sin(%s))", a); break;
++        case 5: dst32(h, "U(cos(%s))", a); break;
++        case 6: dst32(h, w1 >> 27 & 1 ? "U(clamp(exp2(%s), 0.0, 1.0))" : "U(exp2(%s))", a); break;
++        default: bad(h, "instruction");
++        }
++        break;
++    }
++    case 10:
++        cvt(h);
++        break;
++    case 11: {
++        char *e = buf(h);
++
++        if (l && sub >= 2) {
++            char *a = fl(h, src1(h, true), w1 >> 26 & 1, w1 >> 20 & 1), *b = sub == 6 ? NULL : fl(h, src2(h, true), w1 >> 27 & 1, w1 >> 19 & 1);
++
++            if (sub == 3) {
++                dst32(h, "(%s) ? 0xffffffffu : 0u", compare(h, BITS(w1, 14, 4), a, b, true));
++                flags(h, "LI");
++            } else if (sub == 4 || sub == 5) {
++                snprintf(e, 160, "%s(%s, %s)", sub == 4 ? "max" : "min", a, b);
++                dstf(h, false, e);
++            } else if (sub == 6) {              /* gets a number ready for sin, cos, ex2: those take it as it is here */
++                dstf(h, false, a);
++            } else {
++                bad(h, "instruction");
++            }
++        } else {
++            bool n1 = l ? w1 >> 26 & 1 : w0 >> 15 & 1, n2 = l ? w1 >> 27 & 1 : w0 >> 22 & 1;
++
++            snprintf(e, 160, "%s + %s", fl(h, src1(h, true), n1, false), fl(h, l ? src3(h, true) : src2(h, true), n2, false));
++            dstf(h, l ? w1 >> 29 & 1 : w0 >> 8 & 1, e);
++        }
++        break;
++    }
++    case 12: {
++        char *e = buf(h);
++
++        if (l && (sub == 2 || sub == 3)) {
++            dst32(h, "(%s >= 0.0 ? %s : %s)", fl(h, src3(h, true), w1 >> 29 & 1, false), src1(h, true), src2(h, true));
++            flags(h, "LI");
++        } else if (l && sub == 4) {             /* differences within a block of 2 x 2 pixels */
++            int q = BITS(w1, 26, 2), lane = BITS(w0, 16, 3), a = BITS(w0, 9, 7), b = BITS(w1, 14, 7);
++
++            if (lane < 4 || (q != 1 && q != 2) || a != b) {
++                bad(h, "differences between pixels");
++            }
++            snprintf(e, 160, "%sdFd%c(F(r%d))", q == 1 ? "-" : "", lane & 1 ? 'y' : 'x', a);
++            dstf(h, false, e);
++        } else if (l && sub) {
++            bad(h, "instruction");
++        } else {
++            bool n1 = l ? w1 >> 26 & 1 : w0 >> 15 & 1, n2 = l ? w1 >> 27 & 1 : w0 >> 22 & 1;
++
++            snprintf(e, 160, "%s * %s", fl(h, src1(h, true), n1, false), fl(h, src2(h, true), n2, false));
++            dstf(h, l ? w1 >> 20 & 1 : w0 >> 8 & 1, e);
++        }
++        break;
++    }
++    case 13: {
++        static const char *const lo[4] = { "%s%s & %s%s", "%s%s | %s%s", "%s%s ^ %s%s", "" };
++
++        if (h->imm) {
++            int k = (w0 >> 15 & 1) << 1 | (w0 >> 8 & 1);
++            char *a = src1(h, true), *b = src2(h, true);
++
++            if (k == 3) {
++                dst32(h, "%s", b);
++            } else {
++                dst32(h, k == 0 ? "%s%s & %s" : k == 1 ? "%s%s | %s" : "%s%s ^ %s", w0 >> 22 & 1 ? "~" : "", a, b);
++            }
++        } else if (l && sub == 0) {
++            bool w = w1 >> 26 & 1;
++            int k = BITS(w1, 14, 2);
++            char *a = src1(h, w), *b = src2(h, w);
++
++            g_string_append(h->b, "t = ");
++            if (k == 3) {
++                g_string_append_printf(h->b, "%s%s", w1 >> 17 & 1 ? "~" : "", b);
++            } else {
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wformat-nonliteral"
++                g_string_append_printf(h->b, lo[k], w1 >> 16 & 1 ? "~" : "", a, w1 >> 17 & 1 ? "~" : "", b);
++#pragma GCC diagnostic pop
++            }
++            g_string_append(h->b, ";");
++            if (w) {
++                put(h);
++            } else {
++                put16(h);
++                g_string_append(h->b, " t = uint(bitfieldExtract(int(t), 0, 16));");
++            }
++            flags(h, "LI");
++        } else if (l && sub == 1) {
++            g_string_append_printf(h->b, "a%d = (%s + %uu) & 0xffffu;", BITS(w0, 2, 3), areg(h, larg(h)), BITS(w0, 9, 16));
++        } else if (l && (sub == 2 || sub == 3)) {
++            int ty = BITS(w1, 21, 3), k = ty == 6 ? 1 : ty == 4 ? 2 : ty == 5 ? 4 : 0, d = BITS(w0, 2, 7), a = larg(h);
++
++            if (!k) {
++                bad(h, "small local memory");
++            }
++            for (int i = 0; i < k; i++) {
++                char *m = buf(h);
++
++                snprintf(m, 160, "lm[((%uu + %s) >> 2) & 255u]", BITS(w0, 9, 16) + i * 4, areg(h, a));
++                g_string_append_printf(h->b, sub == 2 ? "r%d = %s; " : "%2$s = r%1$d; ", d + i, m);
++            }
++        } else {
++            bad(h, "instruction");
++        }
++        break;
++    }
++    case 14: {
++        char *e = buf(h);
++
++        if (l && sub >= 2) {
++            bad(h, "64-bit numbers");
++            break;
++        }
++        {
++            bool n1 = l ? w1 >> 26 & 1 : w0 >> 15 & 1, n2 = l ? w1 >> 27 & 1 : w0 >> 22 & 1;
++            char *a = fl(h, src1(h, true), n1, false), *b = fl(h, src2(h, true), false, false);
++            char *c = fl(h, l ? src3(h, true) : reg(h, BITS(w0, 2, 6)), n2, false);
++
++            snprintf(e, 160, "%s * %s + %s", a, b, c);
++            dstf(h, l ? w1 >> 29 & 1 : w0 >> 8 & 1, e);
++        }
++        break;
++    }
++    case 15:
++        if (l && sub == 7) {
++            break;
++        }
++        if (l && sub == 6) {
++            bad(h, "geometry output");
++            break;
++        }
++        tex(h);
++        break;
++    }
++}
++
++/* The test before a long instruction. NULL: always */
++static char *pred(Sh *h)
++{
++    int t = BITS(h->w1, 7, 5), p = BITS(h->w1, 12, 2);
++    char *s;
++
++    if (t == 15) {
++        return NULL;
++    }
++    s = buf(h);
++    if (t < 16) {
++        snprintf(s, 160, "(p%d & %du) != 0u", p, t);
++    } else if (t == 0x13) {
++        snprintf(s, 160, "(p%d & 9u) != 0u", p);
++    } else if (t == 0x1c) {
++        snprintf(s, 160, "(p%d & 9u) == 0u", p);
++    } else if (t == 0x11 || t == 0x1e) {
++        snprintf(s, 160, "k%d %s 0u", p, t == 0x11 ? "!=" : "==");
++    } else {
++        bad(h, "test");
++        strcpy(s, "true");
++    }
++    return s;
++}
++
++static void head(Sh *h, GString *b, const char *body);
++
++char *nv_sh_glsl(const uint32_t *code, int n, uint32_t at, const NvShIn *in, NvShOut *out)
++{
++    Sh *h = g_new0(Sh, 1);
++    GString *top = g_string_new(NULL);
++    int blocks = 0;
++    bool flow = false, back = false;
++
++    memset(out, 0, sizeof(*out));
++    h->code = code, h->n = n, h->at = at, h->in = in, h->out = out;
++    h->b = g_string_new(NULL);
++    for (int i = 0; i < n; i += is_long(code[i]) ? 2 : 1) {     /* where do blocks start? */
++        uint32_t w0 = code[i], w1 = is_long(w0) ? code[i + 1] : 0, o = w0 >> 28;
++
++        if ((w0 & 3) == 3 && o != 0 && o != 6 && o != 7 && o != 8 && o != 10) {
++            flow = true;
++            if (i + 2 < n) {
++                h->leader[i + 2] = 1;
++            }
++            if (o == 1 || o == 2 || o == 4) {
++                int t = (target(w0, w1) - (int)at) / 4;
++
++                if (t < 0 || t >= n) {
++                    h->w0 = w0, h->w1 = w1;
++                    bad(h, "branch outside");
++                } else {
++                    h->leader[t] = 1;
++                    back |= t <= i;
++                }
++            }
++            back |= o == 3 || o == 2;
++        }
++    }
++    h->leader[0] = 1;
++    for (int i = 0; i < n; i++) {
++        h->block[i] = h->leader[i] ? blocks++ : 0;
++    }
++    if (flow) {
++        g_string_append(h->b, back ? "uint pc = 0u;\nfor (int g = 0; g < 100000; g++) {\n" : "uint pc = 0u;\n{\n");
++    }
++    for (int i = 0; i < n; ) {
++        uint32_t w0 = code[i], w1;
++        char *p = NULL;
++        bool left = false;
++
++        if (flow && h->leader[i]) {
++            g_string_append_printf(h->b, "if (pc == %du) {\n", h->block[i]);
++        }
++        h->lng = is_long(w0);
++        w1 = h->lng ? code[i + 1] : 0;
++        h->w0 = w0, h->w1 = w1;
++        i += h->lng ? 2 : 1;
++        h->imm = h->lng && (w0 & 3) == 1 && (w1 & 3) == 3;
++        if ((w0 & 3) == 3) {                    /* flow */
++            uint32_t o = w0 >> 28;
++            int t = o == 1 || o == 2 || o == 4 ? (target(w0, w1) - (int)at) / 4 : 0;
++
++            t = t >= 0 && t < n ? h->block[t] : 0;
++            if (o == 0 || o == 1 || o == 3 || o == 5) {
++                p = pred(h);
++            }
++            if (o == 1 || o == 3 || o == 5) {
++                char *e = buf(h);
++
++                if (o == 1) {
++                    snprintf(e, 160, "%du", t);
++                } else {
++                    strcpy(e, o == 3 ? "rs[--rp]" : "bs[--bp]");
++                }
++                left = true;
++                if (p) {
++                    g_string_append_printf(h->b, "pc = %du; if (%s) pc = %s;\n", i < n ? h->block[i] : 0, p, e);
++                } else {
++                    g_string_append_printf(h->b, "pc = %s;\n", e);
++                }
++            } else if (o == 0) {
++                g_string_append_printf(h->b, p ? "if (%s) discard;\n" : "discard;\n", p);
++            } else if (o == 2) {
++                g_string_append_printf(h->b, "rs[rp++] = %du; pc = %du;\n", i < n ? h->block[i] : 0, t);
++                left = true;
++            } else if (o == 4) {
++                g_string_append_printf(h->b, "bs[bp++] = %du;\n", t);
++            } else if (o != 6 && o != 7 && o != 10) {
++                bad(h, "flow");
++            }
++        } else {
++            bool end = h->lng && !h->imm && (w1 & 3) == 1;
++
++            p = h->lng && !h->imm ? pred(h) : NULL;
++            if (p) {
++                g_string_append_printf(h->b, "if (%s) { ", p);
++            }
++            one(h);
++            if (end) {
++                g_string_append(h->b, " fin(); return;");
++            }
++            g_string_append(h->b, p ? " }\n" : "\n");
++        }
++        if (flow && (i >= n || h->leader[i])) {
++            if (!left) {
++                g_string_append_printf(h->b, "pc = %du;\n", i < n ? h->block[i] : 0);
++            }
++            g_string_append(h->b, "}\n");
++        }
++    }
++    if (flow) {
++        g_string_append(h->b, "}\n");
++    }
++    head(h, top, h->b->str);
++    g_string_append(top, "void main()\n{\n");
++    g_string_append(top, h->b->str);
++    g_string_append(top, "fin();\n}\n");
++    g_string_free(h->b, TRUE);
++    g_free(h);
++    return g_string_free(top, FALSE);
++}
++
++static bool used(const char *b, const char *name, int i)
++{
++    char s[24];
++    int n = snprintf(s, sizeof(s), "%s%d", name, i);
++
++    for (const char *p = strstr(b, s); p; p = strstr(p + 1, s)) {
++        if (!g_ascii_isdigit(p[n]) && (p == b || !(g_ascii_isalnum(p[-1]) || p[-1] == '_'))) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void head(Sh *h, GString *b, const char *body)
++{
++    const NvShIn *in = h->in;
++    static const char *const ty[] = { "sampler2D", "sampler3D", "samplerCube", "sampler2DArray", "sampler2DShadow" };
++    static const char *const al[8] = { "false", "a < ar", "a == ar", "a <= ar", "a > ar", "a != ar", "a >= ar", "true" };
++    int nin = MAX(in->count, in->smooth);
++
++    g_string_append(b, "#version 410 core\n#define F(x) uintBitsToFloat(x)\n#define U(x) floatBitsToUint(x)\n"
++                       "uint LF(uint x) { float f = F(x); return isnan(f) ? 8u : f < 0.0 ? 1u : f == 0.0 ? 2u : 4u; }\n"
++                       "uint LI(uint x) { return x == 0u ? 2u : int(x) < 0 ? 1u : 4u; }\nuint t; uvec4 q; uint lm[256]; uint rs[8]; int rp = 0; uint bs[8]; int bp = 0;\n");
++    for (int i = 0; i < 128; i++) {
++        bool u = used(body, "r", i) || (in->frag && (i < (in->multi ? 4 * MAX(1, in->results / 4) : 4) || (in->depth && i == in->results)));
++
++        if (u) {
++            g_string_append_printf(b, "uint r%d = 0u;\n", i);
++        }
++        if (!in->frag && (used(body, "o", i) || memchr(in->map, i, in->maps))) {
++            g_string_append_printf(b, "uint o%d = 0u;\n", i);
++        }
++    }
++    for (int i = 0; i < 8; i++) {
++        if (used(body, "a", i)) {
++            g_string_append_printf(b, "uint a%d = 0u;\n", i);
++        }
++        if (i < 4) {
++            g_string_append_printf(b, "uint p%d = 2u, k%d = 0u;\n", i, i);
++        }
++    }
++    for (int i = 0; i < 16; i++) {
++        if (h->out->cb >> i & 1) {
++            g_string_append_printf(b, "layout(std140) uniform %sB%d { uvec4 c%d[%u]; };\n", in->frag ? "P" : "V", i, i, h->out->cbn[i] == ~0u ? 4096 : h->out->cbn[i] / 16);
++            if (h->out->cbn[i] == ~0u) {
++                g_string_append_printf(b, "uint C%d(uint i) { return c%d[i >> 2 & 4095u][i & 3u]; }\n", i, i);
++            }
++        }
++        if (!in->frag && used(body, "at", i)) {
++            g_string_append_printf(b, "layout(location = %d) in uvec4 at%d;\n", i, i);
++        }
++        if (i < h->out->units) {
++            g_string_append_printf(b, "uniform %s s%d;\n", ty[in->tex[h->out->t[i]]], i);
++        }
++    }
++    g_string_append(b, "uniform vec4 ts[16];\n");
++    for (int i = 0; i < nin && i < 64; i += 4) {
++        const char *io = in->frag ? "in" : "out";
++
++        g_string_append_printf(b, "smooth %s vec4 vs%d;\nflat %s vec4 vf%d;\n", io, i / 4, io, i / 4);
++        if (in->linear[i >> 5 & 3] >> (i & 31) & 15) {
++            g_string_append_printf(b, "noperspective %s vec4 vl%d;\n", io, i / 4);
++        }
++    }
++    if (!in->frag) {
++        g_string_append(b, "uniform vec4 va, vb;\nvoid fin()\n{\n");
++        for (int i = 0; i < 4; i++) {
++            g_string_append_printf(b, "float p%c = %s%d%s;\n", "xyzw"[i], in->map[i] < 0x40 ? "F(o" : in->map[i] == 0x41 ? "1.0 + 0.0 * float(" : "0.0 * float(",
++                                   in->map[i] < 0x40 ? in->map[i] : 0, ")");
++        }
++        g_string_append(b, "gl_Position = vec4(px * va.x + pw * vb.x, py * va.y + pw * vb.y, pz * va.z + pw * vb.z, pw);\n");
++        for (int i = 0; i < nin && i < 64; i += 4) {
++            g_string_append_printf(b, "vs%d = vf%d = vec4(", i / 4, i / 4);
++            for (int k = 0; k < 4; k++) {
++                int m = in->offset + i + k, o = i + k < nin && m < in->maps ? in->map[m] : 0x40;
++
++                if (o < 0x40) {
++                    g_string_append_printf(b, "F(o%d)%s", o, k < 3 ? ", " : ");\n");
++                } else {
++                    g_string_append_printf(b, "%s%s", o == 0x41 ? "1.0" : "0.0", k < 3 ? ", " : ");\n");
++                }
++            }
++            if (in->linear[i >> 5 & 3] >> (i & 31) & 15) {
++                g_string_append_printf(b, "vl%d = vs%d;\n", i / 4, i / 4);
++            }
++        }
++        g_string_append(b, "}\n");
++        return;
++    }
++    {
++        int nt = in->multi ? MAX(1, MIN(8, in->results / 4)) : 1;
++
++        for (int i = 0; i < nt; i++) {
++            g_string_append_printf(b, "layout(location = %d) out vec4 c_%d;\n", i, i);
++        }
++        g_string_append(b, "uniform float ar;\nvoid fin()\n{\n");
++        for (int i = 0; i < nt; i++) {
++            g_string_append_printf(b, "vec4 w%d = vec4(F(r%d), F(r%d), F(r%d), F(r%d));\n", i, i * 4, i * 4 + 1, i * 4 + 2, i * 4 + 3);
++            if (!i && in->alpha && in->alpha < 8) {
++                g_string_append_printf(b, "{ float a = w0.a; if (!(%s)) discard; }\n", al[in->alpha - 1]);
++            }
++            if (in->srgb) {
++                g_string_append_printf(b, "w%d.rgb = mix(w%d.rgb * 12.92, 1.055 * pow(max(w%d.rgb, 0.0), vec3(1.0 / 2.4)) - 0.055, greaterThan(w%d.rgb, vec3(0.0031308)));\n",
++                                       i, i, i, i);
++            }
++            g_string_append_printf(b, "c_%d = w%d%s;\n", i, i, in->swap[i] ? ".bgra" : "");
++        }
++        if (in->depth) {
++            g_string_append_printf(b, "gl_FragDepth = F(r%d);\n", in->results);
++        }
++        g_string_append(b, "}\n");
++    }
++}
+diff --git a/hw/display/nv_sh.h b/hw/display/nv_sh.h
+new file mode 100644
+index 0000000000..09a81a170e
+--- /dev/null
++++ b/hw/display/nv_sh.h
+@@ -0,0 +1,33 @@
++/* GeForce 9400M (Tesla) shader programs to GLSL 4.10 */
++#ifndef NV_SH_H
++#define NV_SH_H
++
++enum { NV_T_2D, NV_T_3D, NV_T_CUBE, NV_T_2DA, NV_T_2DS };         /* what a texture is, for the sampler's type */
++
++typedef struct NvShIn {                 /* everything that the translation depends on, next to the code */
++    uint8_t frag;
++    /* vertex: attribute register -> attribute * 4 + component, 0xf0 vertex number, 0xf1 instance number, 0xff none */
++    uint8_t attr[80];
++    uint8_t map[68], maps;              /* result register of each thing that goes on; the first four are the position */
++    /* both: how the things that go on are numbered */
++    uint8_t count, offset, smooth, umask;
++    uint32_t linear[4];
++    /* fragment */
++    uint8_t results, multi, depth, alpha, srgb;
++    uint8_t swap[8];                    /* render target n: blue first */
++    uint8_t tex[32];                    /* NV_T_ */
++} NvShIn;
++
++typedef struct NvShOut {
++    uint32_t cb;                        /* constant buffers used */
++    uint32_t cbn[16];                   /* bytes used of each, 0xffffffff: all of it */
++    int units;                          /* samplers: texture and sampler number of each */
++    uint8_t t[16], s[16];
++    int bad;                            /* instructions that are not done */
++    char why[200];
++} NvShOut;
++
++int nv_sh_length(uint32_t (*get)(void *, uint32_t), void *o, uint32_t at, uint32_t *code, int max);
++char *nv_sh_glsl(const uint32_t *code, int n, uint32_t at, const NvShIn *in, NvShOut *out);
++
++#endif
 diff --git a/hw/display/radeon_juniper.c b/hw/display/radeon_juniper.c
 new file mode 100644
 index 0000000000..633dffcb0b
@@ -11463,10 +15677,10 @@ index 5654d51638..53a11d1c6e 100644
  }
 diff --git a/hw/i386/mcp79.c b/hw/i386/mcp79.c
 new file mode 100644
-index 0000000000..90b1ff2fd8
+index 0000000000..069113b174
 --- /dev/null
 +++ b/hw/i386/mcp79.c
-@@ -0,0 +1,894 @@
+@@ -0,0 +1,897 @@
 +/*
 + * Nvidia MCP79 (GeForce 9400M chipset) stand-in for Apple's Mac mini 3,1
 + * firmware.  There is no public datasheet: this models only what the firmware
@@ -12145,6 +16359,10 @@ index 0000000000..90b1ff2fd8
 +
 +        pci_set_long(d->config + 0x7c, 0x00002003);
 +        pci_set_long(d->config + 0x4c, 0x80008010);
++        /* the same for the ACPI method GM2C: 25 MHz x 78h [15:8] / [7:0], x 44h [16:9] / [8:0], x C8h [7:4] / [3:0], x 2 = 533 MHz */
++        pci_set_long(d->config + 0x78, 0x00002003);
++        pci_set_long(d->config + 0x44, 0x00000201);
++        pci_set_long(d->config + 0xc8, 0x00000011);
 +        /* board strap, bits 22:21: 00 LPC flash, 10 SPI flash */
 +        d = pci_find_device(nv_bus, 0, PCI_DEVFN(3, 0));
 +        pci_set_long(d->config + 0x88, 0x00400000);
@@ -12315,7 +16533,6 @@ index 0000000000..90b1ff2fd8
 +        { 0x03, 5, 0x0aa3, 0x0b40, 1 },
 +        /* no model of the network part, and the firmware waits for it: leave it out
 +        { 0x0a, 0, 0x0ab0, PCI_CLASS_NETWORK_ETHERNET, 1 }, */
-+        { 0x0a, 1, 0x0ab1, PCI_CLASS_MEMORY_RAM, 0 },
 +    };
 +    NvWin *w;
 +    PCIDevice *host = pci_find_device(bus, 0, 0);
@@ -13671,6 +17888,20 @@ index dc3672db52..3e84913ffe 100644
      bool acpi_only;
  };
  
+diff --git a/include/hw/misc/mcp79.h b/include/hw/misc/mcp79.h
+new file mode 100644
+index 0000000000..81039aebc7
+--- /dev/null
++++ b/include/hw/misc/mcp79.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_MISC_MCP79_H
++#define HW_MISC_MCP79_H
++#include "hw/pci/pci_bus.h"
++#include "hw/i2c/i2c.h"
++void mcp79_create(PCIBus *bus, I2CBus *smbus);
++void mcp79_spd(uint8_t *d, int gb, int slot);
++#endif
 diff --git a/include/hw/southbridge/ich9.h b/include/hw/southbridge/ich9.h
 index 2c35dd0484..21ba280e9f 100644
 --- a/include/hw/southbridge/ich9.h
@@ -13705,6 +17936,35 @@ index 2c35dd0484..21ba280e9f 100644
 +void macefi_flash_op(uint8_t op, uint32_t addr, uint8_t *data, unsigned n);
 +
  #endif /* HW_SOUTHBRIDGE_ICH9_H */
+diff --git a/system/physmem.c b/system/physmem.c
+index c21ea92915..d92d98c52d 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -598,6 +598,11 @@ typedef struct TCGIOMMUNotifier {
+     bool active;
+ } TCGIOMMUNotifier;
+ 
++static void tcg_iommu_flush_work(CPUState *cpu, run_on_cpu_data d)
++{
++    tlb_flush(cpu);
++}
++
+ static void tcg_iommu_unmap_notify(IOMMUNotifier *n, IOMMUTLBEntry *iotlb)
+ {
+     TCGIOMMUNotifier *notifier = container_of(n, TCGIOMMUNotifier, n);
+@@ -605,7 +610,11 @@ static void tcg_iommu_unmap_notify(IOMMUNotifier *n, IOMMUTLBEntry *iotlb)
+     if (!notifier->active) {
+         return;
+     }
+-    tlb_flush(notifier->cpu);
++    if (qemu_cpu_is_self(notifier->cpu)) {
++        tlb_flush(notifier->cpu);
++    } else {
++        async_run_on_cpu(notifier->cpu, tcg_iommu_flush_work, RUN_ON_CPU_NULL);
++    }
+     notifier->active = false;
+     /* We leave the notifier struct on the list to avoid reallocating it later.
+      * Generally the number of IOMMUs a CPU deals with will be small.
 diff --git a/target/i386/cpu.c b/target/i386/cpu.c
 index 5805d33ab9..ac85623a65 100644
 --- a/target/i386/cpu.c
@@ -13786,13 +18046,34 @@ index e6a197602d..3e08812466 100644
  #define CPU_RESOLVING_TYPE TYPE_X86_CPU
  
 diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
-index 2998b1aae7..8aafcf9ee3 100644
+index 2998b1aae7..bbb3f4d569 100644
 --- a/target/i386/tcg/system/misc_helper.c
 +++ b/target/i386/tcg/system/misc_helper.c
-@@ -130,6 +130,309 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
+@@ -130,6 +130,330 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
      }
  }
  
++/* debugging: the chain of callers of the kernel code that is running, by way of its frame pointers */
++int macefi_callers(uint64_t *pc, int n)
++{
++    CPUState *cs = current_cpu;
++    CPUX86State *env;
++    uint64_t bp, f[2];
++    int k = 0;
++
++    if (!cs) {
++        return 0;
++    }
++    env = cpu_env(cs);
++    for (bp = env->regs[R_EBP]; k < n && bp >= 0xffffff0000000000ULL; bp = f[0]) {
++        if (cpu_memory_rw_debug(cs, bp, f, 16, 0) < 0) {
++            break;
++        }
++        pc[k++] = f[1];
++    }
++    return k;
++}
++
 +/*
 + * MACEFI_XE=3: the speed registers of the stock iMac's T7700 (12 x 200 MHz)
 + * MACEFI_XE=4: Core 2 Extreme QX9300 on this 800 MHz bus: 9.5 x 200 MHz
@@ -14099,7 +18380,7 @@ index 2998b1aae7..8aafcf9ee3 100644
  void helper_wrmsr(CPUX86State *env)
  {
      uint64_t val;
-@@ -140,6 +443,9 @@ void helper_wrmsr(CPUX86State *env)
+@@ -140,6 +464,9 @@ void helper_wrmsr(CPUX86State *env)
      val = ((uint32_t)env->regs[R_EAX]) |
          ((uint64_t)((uint32_t)env->regs[R_EDX]) << 32);
  
@@ -14109,7 +18390,7 @@ index 2998b1aae7..8aafcf9ee3 100644
      switch ((uint32_t)env->regs[R_ECX]) {
      case MSR_IA32_SYSENTER_CS:
          env->sysenter_cs = val & 0xffff;
-@@ -334,6 +640,11 @@ void helper_rdmsr(CPUX86State *env)
+@@ -334,6 +661,11 @@ void helper_rdmsr(CPUX86State *env)
  
      cpu_svm_check_intercept_param(env, SVM_EXIT_MSR, 0, GETPC());
  
@@ -14121,7 +18402,7 @@ index 2998b1aae7..8aafcf9ee3 100644
      switch ((uint32_t)env->regs[R_ECX]) {
      case MSR_IA32_SYSENTER_CS:
          val = env->sysenter_cs;
-@@ -460,6 +771,9 @@ void helper_rdmsr(CPUX86State *env)
+@@ -460,6 +792,9 @@ void helper_rdmsr(CPUX86State *env)
      case MSR_MCG_STATUS:
          val = env->mcg_status;
          break;
@@ -14131,7 +18412,7 @@ index 2998b1aae7..8aafcf9ee3 100644
      case MSR_IA32_MISC_ENABLE:
          val = env->msr_ia32_misc_enable;
          break;
-@@ -517,6 +831,8 @@ G_NORETURN void helper_hlt(CPUX86State *env)
+@@ -517,6 +852,8 @@ G_NORETURN void helper_hlt(CPUX86State *env)
      cpu_loop_exit(cs);
  }
  
@@ -14140,7 +18421,7 @@ index 2998b1aae7..8aafcf9ee3 100644
  void helper_monitor(CPUX86State *env, target_ulong ptr)
  {
      if ((uint32_t)env->regs[R_ECX] != 0) {
-@@ -524,16 +840,38 @@ void helper_monitor(CPUX86State *env, target_ulong ptr)
+@@ -524,16 +861,38 @@ void helper_monitor(CPUX86State *env, target_ulong ptr)
      }
      /* XXX: store address? */
      cpu_svm_check_intercept_param(env, SVM_EXIT_MONITOR, 0, GETPC());

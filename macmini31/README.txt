@@ -26,9 +26,9 @@ BUILD
 2. python3 tools/mm31_rom.py MM31_0081_06B_LOCKED.scap vm/MM31.fd
 3. zsh macmini31/build.sh vm/MM31.fd vm/MM31-Quad.fd
 4. zsh macmini31/run.sh vm/MM31-Quad.fd 60        (the first start makes nvram/MM31.nvram)
-5. python3 tools/bootargs.py nvram/MM31.nvram "-v debug=0x8 serial=3 nv_disable=1"
-   (serial=3: serial output. nv_disable=1: keeps macOS's own Nvidia driver off; without it macOS crashes, see below)
-6. zsh macmini31/run.sh vm/MM31-Quad.fd 200 --disk YOURDISK.img        (add --window to see the screen)
+5. python3 tools/bootargs.py nvram/MM31.nvram "-v debug=0x8 serial=3"
+   (serial=3: serial output)
+6. zsh macmini31/run.sh vm/MM31-Quad.fd 200 --disk YOURDISK.img        (add --window to see the screen, --ram 4 for an installed Yosemite)
 7. grep 'ProcessorId\|Started cpu' logs/MM31.com1        (lists the cores that started)
 
   ca3582a79a5fb94d1c89e5a0b53ee3519ffdf7ca6a1ae84277c2bd25ab05eb09  vm/MM31.fd
@@ -40,12 +40,19 @@ give that dump to build.sh. Keep the dump, and have a programmer ready to write 
 A four-core CPU may also need changes to the CPU's pins. The emulator cannot test pins, voltage, heat or power.
 
 KNOWN GAPS OF THE EMULATED BOARD
-- The graphics chip is the Mini's own GeForce 9400M, but only its display part. The firmware's Nvidia driver runs its video BIOS, reads
-  the monitor on the mini-DVI port and sets 1280x800, and the Yosemite installer shows on it.
-- There is no 2D or 3D engine. macOS's Nvidia driver needs them ("rmStart failed") and crashes, so nv_disable=1 is needed.
-  A real Mini does not need it.
+- Graphics: see THE GEFORCE 9400M below for what is missing.
 - The Mini DisplayPort has nothing connected.
 - No Ethernet.
 - A few starts hung while the firmware woke the other cores. The cause is not known. Later starts worked.
-- An installed Yosemite gets stuck at login with nv_disable=1 (single-user mode works).
 - Not tested: more than 4 GB of RAM, sleep.
+
+THE GEFORCE 9400M
+The emulated chip is the Mini's own (MCP79). Apple's unchanged Nvidia drivers run on it: the one in the firmware and the ones in Yosemite
+(NVDAResmanTesla, NVDANV50HalTesla, GeForceTesla). Checked with an installed Yosemite 10.10.5, 4 GB, on an Apple M2: login, desktop, Dock,
+a window with its shadow, the mouse pointer. One monitor, 1024x768.
+- Shaders of the chip are translated to GLSL and drawn by the host's OpenGL 4.1, so this is not tied to macOS hosts. The Linux way (EGL)
+  is written but has never been built or tried.
+- Not done: geometry shaders, anti-aliasing, sRGB and depth textures, occlusion queries, clip rectangles, video decoding, a second monitor.
+  Games and 3D programs have not been tried.
+- The size of the display's read-ahead buffer (register 100b04) is a guess; the real number is not known.
+Register and instruction names come from the envytools and nouveau projects and from Nvidia's open-gpu-doc.

@@ -1,0 +1,31 @@
+Firmware update test: the whole 2 MB flash chip is emulated and Apple's own updater writes it. NOTHING HERE HAS BEEN FLASHED TO A REAL MAC.
+
+RUN (from the MacEFI-QEMU folder)
+  cp flash/chip-stock.bin flash/chip.bin          chip-stock.bin is ready to flash our ROM on its next start
+  MACEFI_FLASH=$PWD/flash/chip.bin python3 tools/boot.py IM71 90 --window --ram 2 --disk flash/updater.img
+  python3 tools/flashnext.py flash/chip.bin flash/updater.img EfiUpdaterOurs.efi LOCKED_IM71_007A_03B_X.fd    schedule another update
+  logs/IM71.post: FLASH lines = every erase, program and refused command.
+  MACEFI_FLASH=file       whole chip in a file, same bytes as a clip-on programmer reads. Without it only the NVRAM file is used.
+  MACEFI_FLASHCHIP=       sst16 (default), mx16, st16. Only sst16 has been tested.
+  MACEFI_FLASH_DIE=n      cut the power after n writes (165000 = halfway through the boot block)
+
+APPLE'S UPDATER (iMac EFI Firmware Update 1.3, EfiUpdaterApp2.efi)
+  Started by BootNext with options "-x efi-apple-payload0-data"; that variable holds the path of the ROM file. tools/flashnext.py sets both.
+  Takes only Apple's exact ROM (CRC32 2b90a155) and only over B00, B01, B02. A chip that says B03 is refused (result 02 85).
+  tools/approve.py makes a copy that takes our ROM over B03; all its other checks stay on. "-Safetyoff" not used.
+  It rewrites only the 64 KB blocks that differ and leaves the NVRAM block alone.
+
+RESULTS
+  B02-labelled stock chip + Apple's unmodified updater and ROM: blocks 000000 and 1E0000 rewritten, chip = Apple's ROM. (tools/relabel.py made the label; no real B02 image here.)
+  Stock B03 + our ROM (IM71-C2E-8GB.fd): blocks 000000, 040000, 1D0000 rewritten, chip = our file. Starts with X9000 at 3.2 GHz, 8 GB.
+  Power cut in block 1D0000: dead, no start. Old chip file written back: starts, update completes.
+
+NOT COVERED: the real chip's part number, the Mac app and `bless` in macOS, the chipset's BIOS lock/SMI, the recovery CD, voltage, heat, stability.
+DATA OF ONE MAC, AND WHO KEEPS IT (read from the code of EfiUpdaterApp2.efi, x64)
+  1A0000 variables (NVRAM)      1C8000-1C9FFF "Fsys" store: serial number (ssn) etc.      1FFF00 128 bytes factory data (updater text: "Factory data/FW Guid").
+  Apple's updater copies all three from the old chip into the new image before it writes, by default (function 10001a34).
+  The Fsys copy needs that area to be blank in the new image; it is in our ROMs. If the new image has data there, it prints an error and does not copy.
+  NOT TESTED with real data: the test chip had no serial and no factory data, only variables.
+  A clip-on programmer writes the file as it is and keeps NOTHING.
+REAL MAC: read the chip twice and compare first, and keep that dump. With Apple's updater our generic ROM is designed to be fine.
+With a programmer, patch THAT dump; never write a file from here over the whole chip.

@@ -1,0 +1,22 @@
+PROCESSOR NAME IN SYSTEM INFORMATION (Yosemite 10.10.5 only)
+  Yosemite picks the name from a fixed list in AppleSystemInfo.framework, by processor type (firmware, SMBIOS 131) and cores. The list
+  has no Core 2 Extreme, so no firmware change can show it. tools/cpuname_patch.py replaces "Intel Core 2 Duo" (type 0301h, 2 cores).
+  macos/AppleSystemInfo-X9000 = the two patched files, signed ad hoc. They go into
+  /System/Library/PrivateFrameworks/AppleSystemInfo.framework/Versions/A  (AppleSystemInfo, and CodeResources in _CodeSignature).
+  Tested in QEMU: system_profiler says "Intel Core 2 Extreme X9000". The text is fixed: another dual-core Core 2 would be called X9000 too.
+  os/Yosemite-GPU.img has it since 12 Dec 22:35. os/Yosemite-GPU-before-name.img = the same disk without it (an instant clone).
+
+GRAPHICS HANG OF 12 DEC 22:05 ("PM4 channel is hung", black screen)
+  hw/display/radeon_juniper_3d.c: the table of surfaces drawn in system memory held 32; when it was full it was flushed, but surfaces of the
+  batch being built had no serial, were skipped, and entry 33 overwrote the table's own counter. Fixed: room is made before each draw.
+  Also fixed: a surface already copied back was used again although the system could have changed it.
+  Test: JUNIPER_SHADOWS=n makes room whenever more than n are in use.
+
+SLEEP FREEZES THE EMULATED MAC (13 Dec)
+  Apple's ACPI tables use the ICH codes: sleep type 5 = S3, 6 = S4, 7 = off. QEMU's hw/acpi/core.c acts only on 0 = off, 1 = S3, 2 = S4,
+  so it ignores the command and macOS waits forever ("ACPI SLEEP" / "acpi_sleep_kernel" are the last COM1 lines).
+  Worked around, not fixed: os/Yosemite-GPU.img has com.apple.PowerManagement.plist with sleep, display sleep and disk sleep off.
+  Choosing Apple menu > Sleep still freezes it. Shut Down uses code 7, which QEMU ignores too.
+
+4 CORES (13 Dec): cpuname_patch.py now also names a 4-core Core 2: "Intel Core 2 Extreme QX9300". It takes over the list's Core 2 Solo row, so a one-core
+  Core 2 would show no name. 2 cores still says X9000. Checked inside Yosemite with 4 cores; on os/Yosemite-GPU.img since 13 Dec 01:57.

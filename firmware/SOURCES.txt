@@ -1,0 +1,4 @@
+DL83 https://download.info.apple.com/Mac_OS_X/061-4551.20080407.ft5E2/iMacEFIUpdate1.3.dmg
+DL82 https://download.info.apple.com/Mac_OS_X/061-4543.20080407.Ftg54/MacBookEFIUpdate1.2.dmg
+DL76 https://download.info.apple.com/Mac_OS_X/061-4649.20080421.vgr9P/MacBookProEFIUpdate1.5.1.dmg
+DL989 https://updates.cdn-apple.com/2019/cert/041-85221-20191017-79244f0a-4ce2-487d-be9c-3426c8914340/MacProEFIUpdate.dmg

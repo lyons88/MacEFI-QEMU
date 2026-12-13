@@ -14,6 +14,9 @@ RESULTS (Yosemite installer, 2 GB RAM, verbose boot, 200 seconds each)
 The first three runs were made with another graphics card in the emulator. The patched ROM was then run again with the 9400M: all 4 cores
 start and the installer is on the screen.
 
+An installed Yosemite with 4 GB, in single-user mode: 2.53 GHz, 1064 MHz bus, 4 cores. Four busy loops ran at 97, 97, 94 and 92% CPU.
+(An earlier version of this file said the firmware drops the CPU to 2.40 GHz. That was wrong: the firmware handles the half multiplier.)
+
 THE FIX
 tools/quad_patch.py adds CPUs 2 and 3 to both tables. It is the only change. The two bugs that the iMac7,1 needs patched (wrong PECI
 register, wrong CPU type) are not in this firmware.
@@ -44,5 +47,5 @@ KNOWN GAPS OF THE EMULATED BOARD
 - The Mini DisplayPort has nothing connected.
 - No Ethernet.
 - A few starts hung while the firmware woke the other cores. The cause is not known. Later starts worked.
-- Not tested: more than 2 GB of RAM, sleep, an installed Mac OS X, all four cores under load.
-- The firmware sets a 9x multiplier: 2.40 GHz, not 2.53.
+- An installed Yosemite gets stuck at login with nv_disable=1 (single-user mode works).
+- Not tested: more than 4 GB of RAM, sleep.

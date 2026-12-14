@@ -2563,10 +2563,10 @@ index 0000000000..23cb67e5a5
 +}
 diff --git a/hw/display/nv_mcp79.c b/hw/display/nv_mcp79.c
 new file mode 100644
-index 0000000000..0ab2c97f72
+index 0000000000..a5bfd97528
 --- /dev/null
 +++ b/hw/display/nv_mcp79.c
-@@ -0,0 +1,1366 @@
+@@ -0,0 +1,1388 @@
 +/*
 + * NVIDIA GeForce 9400M (NVAC, the graphics part of the MCP79 chipset), as in the Mac mini 3,1: enough of it for Apple's firmware
 + * driver to set a mode and draw on the screen.
@@ -2633,6 +2633,8 @@ index 0000000000..0ab2c97f72
 +
 +typedef struct NvChan {
 +    bool on, ib, wait;                  /* wait: stopped at a semaphore */
++    uint64_t fc;                        /* where its saved state is, in system memory */
++    uint32_t mark;                      /* left there when it was loaded first. 0: none */
 +    uint64_t inst, push, ht;            /* instance block, push buffer's DMA object, handle table (video memory) */
 +    uint32_t htn;
 +    uint64_t ibase;                     /* ring of push buffer pieces */
@@ -2879,8 +2881,16 @@ index 0000000000..0ab2c97f72
 +
 +static void nv_obj_free(NvObj *o);
 +
++#define NV_MARK 0x58                    /* word of the saved state that the driver leaves at 0 */
++
++/*
++ * Load a channel, or with bit 31 clear, stop it. The GPU saves how far a channel came in the channel's memory, and goes on from there when
++ * the driver loads it again: after display sleep for example. Here the state stays in NvChan, and only a mark is in the memory. A driver
++ * that makes a new channel clears that memory, and with it the mark.
++ */
 +static void nv_chan_load(NvacState *s, int n)
 +{
++    static uint32_t last;
 +    NvChan *c = &s->ch[n];
 +    uint32_t e = s->r[0x2600 / 4 + n], f[0x40];
 +    uint64_t at = NV_STOLEN + ((uint64_t)(e & 0xfffffff) << 8);
@@ -2888,10 +2898,22 @@ index 0000000000..0ab2c97f72
 +    for (int i = 0; i < 0x40; i++) {
 +        f[i] = rd32(at + i * 4);
 +    }
++    c->on = false;
++    if (!(e >> 31)) {
++        return;
++    }
++    if (c->mark && c->fc == at && f[NV_MARK / 4] == c->mark && c->inst == (uint64_t)(f[0x98 / 4] & 0xfffffff) << 12) {
++        c->on = true;
++        nv_note(s, "C channel %d goes on: ring at %x of %x, piece %" PRIx64 " to %" PRIx64 "\n", n, c->ibget, c->ibput, c->get, c->put);
++        return;
++    }
 +    for (int i = 0; i < 8; i++) {
 +        nv_obj_free(c->o[i]);
 +    }
 +    memset(c, 0, sizeof(*c));
++    c->fc = at;
++    c->mark = 0x80000000 | ++last;
++    wr32(at + NV_MARK, c->mark);
 +    c->on = e >> 31;
 +    c->inst = (uint64_t)(f[0x98 / 4] & 0xfffffff) << 12;
 +    c->push = c->inst + ((uint64_t)(f[0x48 / 4] & 0xfffff) << 4);

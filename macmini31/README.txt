@@ -50,8 +50,8 @@ A four-core CPU may also need changes to the CPU's pins. The emulator cannot tes
 KNOWN GAPS OF THE EMULATED BOARD
 - Graphics: see THE GEFORCE 9400M below for what is missing.
 - The Mini DisplayPort has nothing connected.
-- In one of seven starts on 2026-12-13, macOS crashed in Nvidia's graphics driver before the login screen. Starting again worked; the cause is
-  not known.
+- Two of nine starts on 2026-12-13 went wrong in macOS's graphics: once Nvidia's driver crashed before the login screen, once it did not start
+  and the window kept showing boot text. Starting again worked; the cause is not known.
 - A few starts hung while the firmware woke the other cores. The cause is not known. Later starts worked.
 - Not tested: more than 4 GB of RAM, sleep.
 
